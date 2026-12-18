@@ -12,9 +12,11 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
     #include <cstdio>
     #include <dlfcn.h>
+    #include <thread>
 
 namespace
 {
@@ -364,6 +366,31 @@ TEST_CASE("PlatformUtility CreateDIB zero size produces header only", "[utilitie
 #endif
 
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
+#if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+TEST_CASE("PlatformUtility GetCallStack handles concurrent source lookups", "[utilities][platform]")
+{
+    constexpr uint32_t ThreadCount = 8;
+    constexpr uint32_t CallsPerThread = 4;
+    std::atomic<uint32_t> successfulCalls{};
+    std::vector<std::thread> workers;
+    workers.reserve(ThreadCount);
+    for (uint32_t threadIndex = 0; threadIndex < ThreadCount; ++threadIndex)
+    {
+        workers.emplace_back([&] {
+            for (uint32_t callIndex = 0; callIndex < CallsPerThread; ++callIndex)
+            {
+                if (!PlatformUtility::GetCallStack(0).empty())
+                    successfulCalls.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& worker : workers)
+        worker.join();
+
+    CHECK(successfulCalls.load(std::memory_order_relaxed) == ThreadCount * CallsPerThread);
+}
+#endif
+
 TEST_CASE("PlatformUtility GetCPUCoresInfo propagates popen failure", "[utilities] [platform]")
 {
     failPopen.store(true);

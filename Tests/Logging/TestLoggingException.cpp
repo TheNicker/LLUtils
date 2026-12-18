@@ -307,7 +307,26 @@ TEST_CASE("Exception format renders thread roles and system errors", "[logging][
 
 namespace
 {
-#if !(defined(__clang__) && defined(_MSC_VER))
+    // Build the standard nested_exception mixin directly so these tests exercise formatter behavior
+    // independently of the clang-cl/MSVC STL throw_with_nested capture defect.
+    class NestedRuntimeError : public std::runtime_error, public std::nested_exception
+    {
+      public:
+        using std::runtime_error::runtime_error;
+    };
+
+    class NestedSystemError : public std::system_error, public std::nested_exception
+    {
+      public:
+        using std::system_error::system_error;
+    };
+
+    class NestedLLUtilsException : public Exception, public std::nested_exception
+    {
+      public:
+        explicit NestedLLUtilsException(const Exception& exception) : Exception(exception) {}
+    };
+
     void ThrowNestedChain(int depth)
     {
         if (depth == 0)
@@ -318,7 +337,7 @@ namespace
         }
         catch (...)
         {
-            std::throw_with_nested(std::runtime_error("level" + std::to_string(depth)));
+            throw NestedRuntimeError("level" + std::to_string(depth));
         }
     }
     std::exception_ptr CaptureNestedChain(int depth)
@@ -333,7 +352,6 @@ namespace
         }
         return nullptr;
     }
-#endif
 }  // namespace
 
 TEST_CASE("Exception format renders standard, system, nested and unknown causes", "[logging][exception]")
@@ -358,8 +376,22 @@ TEST_CASE("Exception format renders standard, system, nested and unknown causes"
         CHECK_THAT(text, ContainsSubstring("Standard exception: denied"));
         CHECK_THAT(text, ContainsSubstring("System error generic:13"));
     }
-// clang-cl mishandles dynamic_cast to std::nested_exception (bogus result or crash in the formatter).
-#if !(defined(__clang__) && defined(_MSC_VER))
+    {
+        std::exception_ptr captured;
+        try
+        {
+            try { throw std::runtime_error("inner system cause"); }
+            catch (...) { throw NestedSystemError(std::error_code(EACCES, std::generic_category()), "denied"); }
+        }
+        catch (...)
+        {
+            captured = std::current_exception();
+        }
+        const auto text = FormatException(captured);
+        CHECK_THAT(text, ContainsSubstring("Standard exception: denied"));
+        CHECK_THAT(text, ContainsSubstring("System error generic:13"));
+        CHECK_THAT(text, ContainsSubstring("Standard exception: inner system cause"));
+    }
     {
         const auto text = FormatException(CaptureNestedChain(2));
         CHECK_THAT(text, ContainsSubstring("Standard exception: level2"));
@@ -372,23 +404,24 @@ TEST_CASE("Exception format renders standard, system, nested and unknown causes"
         catch (...) { captured = std::current_exception(); }
         CHECK_THAT(FormatException(captured), ContainsSubstring("Unknown/non-standard exception"));
     }
-#endif
     {
         std::exception_ptr captured;
         try { throw 42; }
         catch (...) { captured = std::current_exception(); }
         CHECK_THAT(FormatException(captured), ContainsSubstring("Unknown/non-standard exception"));
     }
-#if !(defined(__clang__) && defined(_MSC_VER))
     {
         struct NonStandardFailure
+        {
+        };
+        struct NestedNonStandardFailure : NonStandardFailure, std::nested_exception
         {
         };
         std::exception_ptr captured;
         try
         {
             try { throw 42; }
-            catch (...) { std::throw_with_nested(NonStandardFailure{}); }
+            catch (...) { throw NestedNonStandardFailure{}; }
         }
         catch (...)
         {
@@ -399,7 +432,6 @@ TEST_CASE("Exception format renders standard, system, nested and unknown causes"
         CHECK_THAT(text, ContainsSubstring("Caused by:"));
         CHECK_THAT(text, ContainsSubstring("Unknown/non-standard exception"));
     }
-#endif
     {
         std::exception_ptr captured;
         try
@@ -413,12 +445,10 @@ TEST_CASE("Exception format renders standard, system, nested and unknown causes"
         CHECK_THAT(text, ContainsSubstring("Caused by:"));
         CHECK_THAT(text, ContainsSubstring("Standard exception: inner root"));
     }
-#if !(defined(__clang__) && defined(_MSC_VER))
     {
         const auto text = FormatException(CaptureNestedChain(20));
         CHECK_THAT(text, ContainsSubstring("[cause depth limit reached]"));
     }
-#endif
 }
 
 TEST_CASE("Nested exception dispatch returns without recursing", "[logging][exception]")
@@ -448,8 +478,6 @@ TEST_CASE("Exception::Rethrow without an active exception reports invalid state"
     }
 }
 
-// clang-cl returns a bogus dynamic_cast for nested_exception wrapped LLUtils exceptions.
-#if !(defined(__clang__) && defined(_MSC_VER))
 TEST_CASE("Exception format follows nested_exception wrapped LLUtils exceptions", "[logging][exception]")
 {
     std::exception_ptr captured;
@@ -461,7 +489,8 @@ TEST_CASE("Exception format follows nested_exception wrapped LLUtils exceptions"
     {
         try
         {
-            std::throw_with_nested(LL_EXCEPTION_DONT_THROW(Exception::ErrorCode::RuntimeError, "outer llutils"));
+            throw NestedLLUtilsException(
+                LL_EXCEPTION_DONT_THROW(Exception::ErrorCode::RuntimeError, "outer llutils"));
         }
         catch (...)
         {
@@ -483,7 +512,7 @@ TEST_CASE("Exception format follows nested wrapper around a preconstructed LLUti
     try
     {
         try { throw std::runtime_error("wrapper cause"); }
-        catch (...) { std::throw_with_nested(prepared); }
+        catch (...) { throw NestedLLUtilsException(prepared); }
     }
     catch (...)
     {
@@ -495,7 +524,6 @@ TEST_CASE("Exception format follows nested wrapper around a preconstructed LLUti
     CHECK_THAT(text, ContainsSubstring("Caused by:"));
     CHECK_THAT(text, ContainsSubstring("Standard exception: wrapper cause"));
 }
-#endif
 
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
 TEST_CASE("Exception construction survives system message and stack allocation failures", "[logging][exception][alloc]")

@@ -173,6 +173,25 @@ namespace LLUtils
 
             void Chain(std::exception_ptr exception, std::size_t depth = 0)
             {
+                const auto nestedCause = [](const std::exception_ptr& current) {
+                    try
+                    {
+                        std::rethrow_exception(current);
+                    }
+                    catch (const std::nested_exception& nested)
+                    {
+                        return nested.nested_ptr();
+                    }
+                    catch (...)
+                    {
+                        return std::exception_ptr{};
+                    }
+                };
+                const auto standardException = [this](const std::exception& error) {
+                    Append("Standard exception: ");
+                    Append(error.what());
+                    Append("\n");
+                };
                 if (!exception && depth == 0)
                     Append("Termination without an active exception\n");
                 while (exception && depth < MaxCauseDepth && !fTruncated)
@@ -188,31 +207,44 @@ namespace LLUtils
                     {
                         Details(error.GetDetails());
                         cause = error.GetDetails().nestedException.nested_ptr();
-                        // throw_with_nested can wrap an Exception created before the active catch.
-                        // Its snapshot has no cause then, but the wrapper's nested_exception does.
                         if (!cause)
-                            if (const auto* nested = dynamic_cast<const std::nested_exception*>(&error))
-                                cause = nested->nested_ptr();
+                            cause = nestedCause(exception);
+                    }
+                    // Catch the mixin before std::exception. This avoids RTTI cross-casts (which
+                    // are unreliable with clang-cl) and handles wrappers around either base type.
+                    catch (const std::nested_exception& nested)
+                    {
+                        cause = nested.nested_ptr();
+                        try
+                        {
+                            std::rethrow_exception(exception);
+                        }
+                        catch (const std::system_error& error)
+                        {
+                            standardException(error);
+                            SystemCode(error.code());
+                            Append("\n");
+                        }
+                        catch (const std::exception& error)
+                        {
+                            standardException(error);
+                        }
+                        catch (...)
+                        {
+                            Append("Nested non-standard exception\n");
+                        }
+                    }
+                    catch (const std::system_error& error)
+                    {
+                        standardException(error);
+                        SystemCode(error.code());
+                        Append("\n");
+                        cause = nestedCause(exception);
                     }
                     catch (const std::exception& error)
                     {
-                        Append("Standard exception: ");
-                        Append(error.what());
-                        Append("\n");
-                        if (const auto* system = dynamic_cast<const std::system_error*>(&error))
-                        {
-                            SystemCode(system->code());
-                            Append("\n");
-                        }
-                        if (const auto* nested = dynamic_cast<const std::nested_exception*>(&error))
-                            cause = nested->nested_ptr();
-                    }
-                    // The wrapper may not derive from std::exception, and its opaque cause can be
-                    // any exception type (including int); preserve it for the next chain step.
-                    catch (const std::nested_exception& nested)
-                    {
-                        Append("Nested non-standard exception\n");
-                        cause = nested.nested_ptr();
+                        standardException(error);
+                        cause = nestedCause(exception);
                     }
                     catch (...)
                     {

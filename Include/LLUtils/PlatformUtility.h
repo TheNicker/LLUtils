@@ -42,6 +42,7 @@ SOFTWARE.
 #include <dlfcn.h>    // for dladdr
 #include <cxxabi.h>   // for __cxa_demangle
 #include <sys/resource.h>
+#include <mutex>
 #include <algorithm>
 #include <limits>
 #include <time.h>
@@ -284,6 +285,10 @@ namespace LLUtils
                     }
                 }
 #if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+                // elfutils does not promise thread safety for libdwfl; stack traces are often
+                // captured concurrently, so serialize the process-wide module lookup.
+                static std::mutex dwflMutex;
+                const std::lock_guard<std::mutex> lock(dwflMutex);
                 static const Dwfl_Callbacks callbacks = [] {
                     Dwfl_Callbacks result{};
                     result.find_elf       = dwfl_linux_proc_find_elf;
