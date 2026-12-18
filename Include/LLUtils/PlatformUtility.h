@@ -43,9 +43,13 @@ SOFTWARE.
 #include <cxxabi.h>   // for __cxa_demangle
 #include <sys/resource.h>
 #include <algorithm>
+#include <limits>
 #include <time.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
+#if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+#include <elfutils/libdwfl.h>
+#endif
 #endif
 
 #include "StringDefs.h"
@@ -279,6 +283,37 @@ namespace LLUtils
                         }
                     }
                 }
+#if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+                static const Dwfl_Callbacks callbacks = [] {
+                    Dwfl_Callbacks result{};
+                    result.find_elf       = dwfl_linux_proc_find_elf;
+                    result.find_debuginfo = dwfl_standard_find_debuginfo;
+                    return result;
+                }();
+                std::unique_ptr<Dwfl, decltype(&dwfl_end)> dwfl(dwfl_begin(&callbacks), &dwfl_end);
+                if (dwfl && dwfl_linux_proc_report(dwfl.get(), getpid()) == 0 &&
+                    dwfl_report_end(dwfl.get(), nullptr, nullptr) == 0)
+                {
+                    for (auto& entry : stackTrace)
+                    {
+                        const auto address = static_cast<Dwarf_Addr>(entry.address == 0 ? 0 : entry.address - 1);
+                        auto* module     = dwfl_addrmodule(dwfl.get(), address);
+                        auto* line       = module == nullptr ? nullptr : dwfl_module_getsrc(module, address);
+                        if (line == nullptr)
+                            continue;
+                        Dwarf_Addr lineAddress{};
+                        int lineNumber{};
+                        const auto* file = dwfl_lineinfo(line, &lineAddress, &lineNumber, nullptr, nullptr, nullptr);
+                        if (file != nullptr)
+                            entry.sourceFileName = file;
+                        if (lineNumber > 0)
+                            entry.line = static_cast<uint32_t>(lineNumber);
+                        const auto displacement = address >= lineAddress ? address - lineAddress : Dwarf_Addr{};
+                        if (displacement <= std::numeric_limits<uint32_t>::max())
+                            entry.displacement = static_cast<uint32_t>(displacement);
+                    }
+                }
+#endif
     #endif
             }
             catch (...)

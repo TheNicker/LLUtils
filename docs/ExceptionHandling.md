@@ -7,7 +7,8 @@
 - **Thread origin:** each diagnostic records the native thread ID and its main/worker classification when constructed. Formatting on another thread preserves this origin.
 - **Shared snapshot:** diagnostic data is immutable. Copies and moves share it without allocating; moved-from exceptions remain readable. Only a new diagnostic node triggers notification.
 - **System-error capture:** preserve an explicit `std::error_code`, or capture the current OS error before evaluating the description.
-- **Contextual rethrow:** add a higher-level explanation while retaining the original exception's type and lifetime through `std::exception_ptr`.
+- **Contextual rethrow:** add a higher-level explanation while retaining the original exception through `std::nested_exception`.
+- **Stack symbols:** Windows uses DbgHelp; Linux uses `dladdr` and elfutils `libdw` to add module, function, source-file, and line data when available.
 - **Protected observation:** callbacks run synchronously on the emitting thread, outside the registry lock. Observer exceptions are contained, and recursive notification on the same thread is suppressed.
 - **Bounded reports:** [`FormatException`](../Include/LLUtils/ExceptionFormatter.h) formats LLUtils causes, standard nested exceptions, system errors, and unknown exception types. Truncation is explicit and preserves valid UTF-8 boundaries.
 - **Worker failure boundary:** `StartThread` inherits the caller's Windows terminate handler and unwinds task-local objects when an exception reaches its catch.
@@ -78,7 +79,7 @@ int main()
 }
 ```
 
-The report includes `Cannot download image`, followed by a `Caused by:` section containing `Connection refused`. The exit status is 1 for the simulated failure. Link [LLUtils::LLUtils](../CMakeLists.txt) for include paths, C++23, and configured symbol support. For standalone Windows builds, define `UNICODE`, `_UNICODE`, and `NOMINMAX`.
+The report includes `Cannot download image`, followed by a `Caused by:` section containing `Connection refused`. The exit status is 1 for the simulated failure. Link [LLUtils::LLUtils](../CMakeLists.txt) for include paths, C++23, and configured symbol support. Linux CMake builds enable file and line lookup by default and require `pkg-config` plus elfutils `libdw` development files (`libdw-dev` on Debian/Ubuntu, `elfutils-dev` on Alpine). Set `LLUTILS_ENABLE_LINUX_SOURCE_INFO=OFF` to keep function/module symbols without DWARF source locations, or `LLUTILS_ENABLE_DEBUG_SYMBOLS=OFF` to disable stack symbol enrichment. Source locations require the binary or its separate debug information to retain DWARF line tables. For standalone Windows builds, define `UNICODE`, `_UNICODE`, and `NOMINMAX`.
 
 ## Reasoning
 

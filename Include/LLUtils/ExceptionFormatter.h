@@ -10,7 +10,7 @@
 
 namespace LLUtils
 {
-    namespace ExceptionFormatting
+    namespace ExceptionFormatting::Detail
     {
         inline constexpr std::size_t MaxReportBytes = 16 * 1024;
         inline constexpr std::size_t MaxCauseDepth  = 16;
@@ -69,6 +69,8 @@ namespace LLUtils
                             return;
                         const std::wstring_view wideText(nativeText.data(), nativeText.size());
                         // Valid wide text needs at least as many UTF-8 bytes as source code units.
+                        // TODO: Use the remaining report budget here to avoid converting wide text
+                        // that Append will truncate when little space remains.
                         constexpr auto maxSourceCodeUnits = MaxReportBytes;
                         const auto prefixCodeUnits        = UnicodeDetail::FindTruncationBoundary(wideText,
                                                                                                   maxSourceCodeUnits);
@@ -78,7 +80,7 @@ namespace LLUtils
                         }
                         catch (const std::invalid_argument&)
                         {
-                            Append("[invalid path]");
+                            Append("[invalid text]");
                         }
                         fTruncated = fTruncated || prefixCodeUnits < nativeText.size();
                     }
@@ -185,7 +187,9 @@ namespace LLUtils
                     catch (const Exception& error)
                     {
                         Details(error.GetDetails());
-                        cause = error.GetDetails().cause;
+                        cause = error.GetDetails().nestedException.nested_ptr();
+                        // throw_with_nested can wrap an Exception created before the active catch.
+                        // Its snapshot has no cause then, but the wrapper's nested_exception does.
                         if (!cause)
                             if (const auto* nested = dynamic_cast<const std::nested_exception*>(&error))
                                 cause = nested->nested_ptr();
@@ -202,6 +206,13 @@ namespace LLUtils
                         }
                         if (const auto* nested = dynamic_cast<const std::nested_exception*>(&error))
                             cause = nested->nested_ptr();
+                    }
+                    // The wrapper may not derive from std::exception, and its opaque cause can be
+                    // any exception type (including int); preserve it for the next chain step.
+                    catch (const std::nested_exception& nested)
+                    {
+                        Append("Nested non-standard exception\n");
+                        cause = nested.nested_ptr();
                     }
                     catch (...)
                     {
@@ -244,21 +255,21 @@ namespace LLUtils
             std::string fText{""};
             bool fTruncated = false;
         };
-    }  // namespace ExceptionFormatting
+    }  // namespace ExceptionFormatting::Detail
 
     // These functions may allocate. A noexcept reporter must send a static fallback directly
     // to its output sink if formatting fails, without trying to allocate another report.
     inline std::string FormatException(const Exception::EventArgs& details)
     {
-        ExceptionFormatting::Report report;
+        ExceptionFormatting::Detail::Report report;
         report.Details(details);
-        report.Chain(details.cause, 1);
+        report.Chain(details.nestedException.nested_ptr(), 1);
         return report.Take();
     }
 
     inline std::string FormatException(std::exception_ptr exception)
     {
-        ExceptionFormatting::Report report;
+        ExceptionFormatting::Detail::Report report;
         report.Chain(std::move(exception));
         return report.Take();
     }
@@ -266,7 +277,7 @@ namespace LLUtils
     inline native_string_type Exception::FormatStackTrace(const PlatformUtility::StackTrace& stackTrace,
                                                           uint16_t maxDepth)
     {
-        ExceptionFormatting::Report report;
+        ExceptionFormatting::Detail::Report report;
         report.Stack(stackTrace, maxDepth);
         return StringUtility::ToNativeString(report.Take());
     }
