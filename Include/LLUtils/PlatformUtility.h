@@ -289,10 +289,13 @@ namespace LLUtils
                 // captured concurrently, so serialize the process-wide module lookup.
                 static std::mutex dwflMutex;
                 const std::lock_guard<std::mutex> lock(dwflMutex);
+                static char* debuginfoPath = nullptr;
                 static const Dwfl_Callbacks callbacks = [] {
                     Dwfl_Callbacks result{};
                     result.find_elf       = dwfl_linux_proc_find_elf;
                     result.find_debuginfo = dwfl_standard_find_debuginfo;
+                    // The standard callback reads this path slot while searching for debug files.
+                    result.debuginfo_path = &debuginfoPath;
                     return result;
                 }();
                 std::unique_ptr<Dwfl, decltype(&dwfl_end)> dwfl(dwfl_begin(&callbacks), &dwfl_end);
