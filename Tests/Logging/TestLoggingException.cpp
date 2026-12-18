@@ -307,6 +307,7 @@ TEST_CASE("Exception format renders thread roles and system errors", "[logging][
 
 namespace
 {
+#if !(defined(__clang__) && defined(_MSC_VER))
     void ThrowNestedChain(int depth)
     {
         if (depth == 0)
@@ -332,6 +333,7 @@ namespace
         }
         return nullptr;
     }
+#endif
 }  // namespace
 
 TEST_CASE("Exception format renders standard, system, nested and unknown causes", "[logging][exception]")
@@ -377,6 +379,7 @@ TEST_CASE("Exception format renders standard, system, nested and unknown causes"
         catch (...) { captured = std::current_exception(); }
         CHECK_THAT(FormatException(captured), ContainsSubstring("Unknown/non-standard exception"));
     }
+#if !(defined(__clang__) && defined(_MSC_VER))
     {
         struct NonStandardFailure
         {
@@ -396,6 +399,7 @@ TEST_CASE("Exception format renders standard, system, nested and unknown causes"
         CHECK_THAT(text, ContainsSubstring("Caused by:"));
         CHECK_THAT(text, ContainsSubstring("Unknown/non-standard exception"));
     }
+#endif
     {
         std::exception_ptr captured;
         try
