@@ -307,8 +307,9 @@ TEST_CASE("Exception format renders thread roles and system errors", "[logging][
 
 namespace
 {
-    // Build the standard nested_exception mixin directly so these tests exercise formatter behavior
-    // independently of the clang-cl/MSVC STL throw_with_nested capture defect.
+    // Build the standard nested_exception mixin directly so formatter coverage remains available
+    // on clang-cl, whose MSVC exception metadata selects _With_nested_v2's forwarding constructor
+    // instead of its copy constructor (LLVM issue #191462).
     class NestedRuntimeError : public std::runtime_error, public std::nested_exception
     {
       public:
@@ -325,6 +326,10 @@ namespace
     {
       public:
         explicit NestedLLUtilsException(const Exception& exception) : Exception(exception) {}
+    };
+
+    struct StdNestedNonStandardFailure
+    {
     };
 
     void ThrowNestedChain(int depth)
@@ -352,6 +357,22 @@ namespace
         }
         return nullptr;
     }
+
+#if !(defined(__clang__) && defined(_MSC_VER))
+    [[noreturn]] void ThrowStdNestedChain(int depth)
+    {
+        if (depth == 0)
+            throw std::runtime_error("std nested root");
+        try
+        {
+            ThrowStdNestedChain(depth - 1);
+        }
+        catch (...)
+        {
+            std::throw_with_nested(std::runtime_error("std nested level " + std::to_string(depth)));
+        }
+    }
+#endif
 }  // namespace
 
 TEST_CASE("Exception format renders standard, system, nested and unknown causes", "[logging][exception]")
@@ -449,6 +470,43 @@ TEST_CASE("Exception format renders standard, system, nested and unknown causes"
         const auto text = FormatException(CaptureNestedChain(20));
         CHECK_THAT(text, ContainsSubstring("[cause depth limit reached]"));
     }
+}
+
+TEST_CASE("std::throw_with_nested preserves a non-standard cause", "[logging][exception]")
+{
+#if defined(__clang__) && defined(_MSC_VER)
+    SKIP("clang-cl issue #191462: the exception-copy metadata selects the forwarding constructor");
+#else
+    std::exception_ptr captured;
+    try
+    {
+        try { throw 42; }
+        catch (...) { std::throw_with_nested(StdNestedNonStandardFailure{}); }
+    }
+    catch (...)
+    {
+        captured = std::current_exception();
+    }
+    const auto text = FormatException(captured);
+    CHECK_THAT(text, ContainsSubstring("Nested non-standard exception"));
+    CHECK_THAT(text, ContainsSubstring("Caused by:"));
+    CHECK_THAT(text, ContainsSubstring("Unknown/non-standard exception"));
+#endif
+}
+
+TEST_CASE("std::throw_with_nested preserves a multi-level cause chain", "[logging][exception]")
+{
+#if defined(__clang__) && defined(_MSC_VER)
+    SKIP("clang-cl issue #191462: cloning a nested wrapper can recurse while capturing its exception pointer");
+#else
+    std::exception_ptr captured;
+    try { ThrowStdNestedChain(2); }
+    catch (...) { captured = std::current_exception(); }
+    const auto text = FormatException(captured);
+    CHECK_THAT(text, ContainsSubstring("Standard exception: std nested level 2"));
+    CHECK_THAT(text, ContainsSubstring("Caused by:"));
+    CHECK_THAT(text, ContainsSubstring("Standard exception: std nested root"));
+#endif
 }
 
 TEST_CASE("Nested exception dispatch returns without recursing", "[logging][exception]")
