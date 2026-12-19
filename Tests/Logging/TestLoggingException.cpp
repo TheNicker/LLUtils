@@ -195,9 +195,33 @@ TEST_CASE("Exception listeners cannot replace or recurse the original failure", 
     CHECK(nestedRaised);
 }
 
+TEST_CASE("Exception listeners can inspect the active nested cause", "[logging][exception]")
+{
+    bool causeCaptured = false;
+    auto subscription = Exception::OnException.Subscribe(
+        [&](const Exception::EventArgs& args)
+        {
+            causeCaptured = static_cast<bool>(args.nestedException.nested_ptr());
+        });
+
+    try
+    {
+        throw std::runtime_error("listener cause");
+    }
+    catch (...)
+    {
+        const Exception contextual(Exception::ErrorCode::RuntimeError, "fn", "context", false,
+                                   Exception::Mode::Error, 64);
+        (void) contextual;
+    }
+
+    subscription.Unsubscribe();
+    CHECK(causeCaptured);
+}
+
 TEST_CASE("Exception report appends text, invalid utf8 and truncation", "[logging][exception]")
 {
-    using ExceptionFormatting::Report;
+    using ExceptionFormatting::Detail::Report;
     {
         Report report;
         report.Append(std::string_view("a\0b", 3));
@@ -210,14 +234,14 @@ TEST_CASE("Exception report appends text, invalid utf8 and truncation", "[loggin
     }
     {
         Report report;
-        report.Append(std::string(ExceptionFormatting::MaxReportBytes + 4096, 'x'));
+        report.Append(std::string(ExceptionFormatting::Detail::MaxReportBytes + 4096, 'x'));
         report.Append("after truncation");
         report.Append(std::string_view("after truncation view"));
         const auto text = report.Take();
         CHECK_THAT(text, ContainsSubstring("[report truncated]"));
         CHECK(text.find("after truncation") == std::string::npos);
         CHECK(text.find("after truncation view") == std::string::npos);
-        CHECK(text.size() <= ExceptionFormatting::MaxReportBytes + 32);
+        CHECK(text.size() <= ExceptionFormatting::Detail::MaxReportBytes + 32);
     }
 }
 
@@ -229,13 +253,26 @@ TEST_CASE("Exception report stacks include source file and line", "[logging][exc
     frame.sourceFileName = LLUTILS_TEXT("example.cpp");
     frame.address        = 0x1234;
     frame.line           = 42;
-    ExceptionFormatting::Report report;
+    ExceptionFormatting::Detail::Report report;
     report.Stack(PlatformUtility::StackTrace{frame}, 64);
     const auto text = report.Take();
     CHECK_THAT(text, ContainsSubstring("libexample.so"));
     CHECK_THAT(text, ContainsSubstring("exampleFunction"));
     CHECK_THAT(text, ContainsSubstring("example.cpp:42"));
 }
+
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32 && LLUTILS_CHARSET == LLUTILS_CHARSET_UNICODE
+TEST_CASE("Exception report labels invalid native stack text", "[logging][exception]")
+{
+    PlatformUtility::StackTraceEntry frame;
+    frame.name = native_string_type(1, static_cast<native_char_type>(0xd800));
+    ExceptionFormatting::Detail::Report report;
+    report.Stack(PlatformUtility::StackTrace{frame}, 64);
+    const auto text = report.Take();
+    CHECK_THAT(text, ContainsSubstring("[invalid text]"));
+    CHECK(text.find("[invalid path]") == std::string::npos);
+}
+#endif
 
 TEST_CASE("Exception format renders thread roles and system errors", "[logging][exception]")
 {
@@ -270,6 +307,31 @@ TEST_CASE("Exception format renders thread roles and system errors", "[logging][
 
 namespace
 {
+    // Build the standard nested_exception mixin directly so formatter coverage remains available
+    // on clang-cl, whose MSVC exception metadata selects _With_nested_v2's forwarding constructor
+    // instead of its copy constructor (LLVM issue #191462).
+    class NestedRuntimeError : public std::runtime_error, public std::nested_exception
+    {
+      public:
+        using std::runtime_error::runtime_error;
+    };
+
+    class NestedSystemError : public std::system_error, public std::nested_exception
+    {
+      public:
+        using std::system_error::system_error;
+    };
+
+    class NestedLLUtilsException : public Exception, public std::nested_exception
+    {
+      public:
+        explicit NestedLLUtilsException(const Exception& exception) : Exception(exception) {}
+    };
+
+    struct StdNestedNonStandardFailure
+    {
+    };
+
     void ThrowNestedChain(int depth)
     {
         if (depth == 0)
@@ -280,7 +342,7 @@ namespace
         }
         catch (...)
         {
-            std::throw_with_nested(std::runtime_error("level" + std::to_string(depth)));
+            throw NestedRuntimeError("level" + std::to_string(depth));
         }
     }
     std::exception_ptr CaptureNestedChain(int depth)
@@ -295,12 +357,28 @@ namespace
         }
         return nullptr;
     }
+
+#if !(defined(__clang__) && defined(_MSC_VER))
+    [[noreturn]] void ThrowStdNestedChain(int depth)
+    {
+        if (depth == 0)
+            throw std::runtime_error("std nested root");
+        try
+        {
+            ThrowStdNestedChain(depth - 1);
+        }
+        catch (...)
+        {
+            std::throw_with_nested(std::runtime_error("std nested level " + std::to_string(depth)));
+        }
+    }
+#endif
 }  // namespace
 
 TEST_CASE("Exception format renders standard, system, nested and unknown causes", "[logging][exception]")
 {
     {
-        ExceptionFormatting::Report report;
+        ExceptionFormatting::Detail::Report report;
         report.Chain(nullptr);
         CHECK(report.Take() == "Termination without an active exception\n");
     }
@@ -319,8 +397,22 @@ TEST_CASE("Exception format renders standard, system, nested and unknown causes"
         CHECK_THAT(text, ContainsSubstring("Standard exception: denied"));
         CHECK_THAT(text, ContainsSubstring("System error generic:13"));
     }
-// clang-cl mishandles dynamic_cast to std::nested_exception (bogus result or crash in the formatter).
-#if !(defined(__clang__) && defined(_MSC_VER))
+    {
+        std::exception_ptr captured;
+        try
+        {
+            try { throw std::runtime_error("inner system cause"); }
+            catch (...) { throw NestedSystemError(std::error_code(EACCES, std::generic_category()), "denied"); }
+        }
+        catch (...)
+        {
+            captured = std::current_exception();
+        }
+        const auto text = FormatException(captured);
+        CHECK_THAT(text, ContainsSubstring("Standard exception: denied"));
+        CHECK_THAT(text, ContainsSubstring("System error generic:13"));
+        CHECK_THAT(text, ContainsSubstring("Standard exception: inner system cause"));
+    }
     {
         const auto text = FormatException(CaptureNestedChain(2));
         CHECK_THAT(text, ContainsSubstring("Standard exception: level2"));
@@ -333,12 +425,33 @@ TEST_CASE("Exception format renders standard, system, nested and unknown causes"
         catch (...) { captured = std::current_exception(); }
         CHECK_THAT(FormatException(captured), ContainsSubstring("Unknown/non-standard exception"));
     }
-#endif
     {
         std::exception_ptr captured;
         try { throw 42; }
         catch (...) { captured = std::current_exception(); }
         CHECK_THAT(FormatException(captured), ContainsSubstring("Unknown/non-standard exception"));
+    }
+    {
+        struct NonStandardFailure
+        {
+        };
+        struct NestedNonStandardFailure : NonStandardFailure, std::nested_exception
+        {
+        };
+        std::exception_ptr captured;
+        try
+        {
+            try { throw 42; }
+            catch (...) { throw NestedNonStandardFailure{}; }
+        }
+        catch (...)
+        {
+            captured = std::current_exception();
+        }
+        const auto text = FormatException(captured);
+        CHECK_THAT(text, ContainsSubstring("Nested non-standard exception"));
+        CHECK_THAT(text, ContainsSubstring("Caused by:"));
+        CHECK_THAT(text, ContainsSubstring("Unknown/non-standard exception"));
     }
     {
         std::exception_ptr captured;
@@ -353,11 +466,46 @@ TEST_CASE("Exception format renders standard, system, nested and unknown causes"
         CHECK_THAT(text, ContainsSubstring("Caused by:"));
         CHECK_THAT(text, ContainsSubstring("Standard exception: inner root"));
     }
-#if !(defined(__clang__) && defined(_MSC_VER))
     {
         const auto text = FormatException(CaptureNestedChain(20));
         CHECK_THAT(text, ContainsSubstring("[cause depth limit reached]"));
     }
+}
+
+TEST_CASE("std::throw_with_nested preserves a non-standard cause", "[logging][exception]")
+{
+#if defined(__clang__) && defined(_MSC_VER)
+    SKIP("clang-cl issue #191462: the exception-copy metadata selects the forwarding constructor");
+#else
+    std::exception_ptr captured;
+    try
+    {
+        try { throw 42; }
+        catch (...) { std::throw_with_nested(StdNestedNonStandardFailure{}); }
+    }
+    catch (...)
+    {
+        captured = std::current_exception();
+    }
+    const auto text = FormatException(captured);
+    CHECK_THAT(text, ContainsSubstring("Nested non-standard exception"));
+    CHECK_THAT(text, ContainsSubstring("Caused by:"));
+    CHECK_THAT(text, ContainsSubstring("Unknown/non-standard exception"));
+#endif
+}
+
+TEST_CASE("std::throw_with_nested preserves a multi-level cause chain", "[logging][exception]")
+{
+#if defined(__clang__) && defined(_MSC_VER)
+    SKIP("clang-cl issue #191462: cloning a nested wrapper can recurse while capturing its exception pointer");
+#else
+    std::exception_ptr captured;
+    try { ThrowStdNestedChain(2); }
+    catch (...) { captured = std::current_exception(); }
+    const auto text = FormatException(captured);
+    CHECK_THAT(text, ContainsSubstring("Standard exception: std nested level 2"));
+    CHECK_THAT(text, ContainsSubstring("Caused by:"));
+    CHECK_THAT(text, ContainsSubstring("Standard exception: std nested root"));
 #endif
 }
 
@@ -388,8 +536,6 @@ TEST_CASE("Exception::Rethrow without an active exception reports invalid state"
     }
 }
 
-// clang-cl returns a bogus dynamic_cast for nested_exception wrapped LLUtils exceptions.
-#if !(defined(__clang__) && defined(_MSC_VER))
 TEST_CASE("Exception format follows nested_exception wrapped LLUtils exceptions", "[logging][exception]")
 {
     std::exception_ptr captured;
@@ -401,7 +547,8 @@ TEST_CASE("Exception format follows nested_exception wrapped LLUtils exceptions"
     {
         try
         {
-            std::throw_with_nested(LL_EXCEPTION_DONT_THROW(Exception::ErrorCode::RuntimeError, "outer llutils"));
+            throw NestedLLUtilsException(
+                LL_EXCEPTION_DONT_THROW(Exception::ErrorCode::RuntimeError, "outer llutils"));
         }
         catch (...)
         {
@@ -413,7 +560,28 @@ TEST_CASE("Exception format follows nested_exception wrapped LLUtils exceptions"
     CHECK_THAT(text, ContainsSubstring("Caused by:"));
     CHECK_THAT(text, ContainsSubstring("inner llutils"));
 }
-#endif
+
+TEST_CASE("Exception format follows nested wrapper around a preconstructed LLUtils exception",
+          "[logging][exception]")
+{
+    const Exception prepared(Exception::ErrorCode::RuntimeError, "fn", "prepared exception", false,
+                             Exception::Mode::Exception, 0);
+    std::exception_ptr captured;
+    try
+    {
+        try { throw std::runtime_error("wrapper cause"); }
+        catch (...) { throw NestedLLUtilsException(prepared); }
+    }
+    catch (...)
+    {
+        captured = std::current_exception();
+    }
+
+    const auto text = FormatException(captured);
+    CHECK_THAT(text, ContainsSubstring("prepared exception"));
+    CHECK_THAT(text, ContainsSubstring("Caused by:"));
+    CHECK_THAT(text, ContainsSubstring("Standard exception: wrapper cause"));
+}
 
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
 TEST_CASE("Exception construction survives system message and stack allocation failures", "[logging][exception][alloc]")

@@ -68,6 +68,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y mingw-w64
 
+      - name: Install Linux DWARF symbolizer
+        if: runner.os == 'Linux' && matrix.mingw == false
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdw-dev pkg-config
+
       - name: Configure CMake
         run: >
           cmake -S . -B build
@@ -157,7 +163,7 @@ jobs:
           fetch-depth: 1
 
       - name: Install toolchain
-        run: apk add --no-cache build-base cmake ninja clang binutils musl-utils tar
+        run: apk add --no-cache build-base cmake ninja clang binutils musl-utils tar elfutils-dev
 
       - name: Cache Catch2
         uses: ./.github/actions/cache-catch2
@@ -226,7 +232,7 @@ jobs:
           fetch-depth: 1
 
       - name: Install toolchain
-        run: apk add --no-cache build-base cmake ninja lcov gzip musl-utils tar
+        run: apk add --no-cache build-base cmake ninja lcov gzip musl-utils tar elfutils-dev
 
       - name: Cache Catch2
         uses: ./.github/actions/cache-catch2
