@@ -10,7 +10,7 @@
 
 namespace LLUtils
 {
-    namespace ExceptionFormatting
+    namespace ExceptionFormatting::Detail
     {
         inline constexpr std::size_t MaxReportBytes = 16 * 1024;
         inline constexpr std::size_t MaxCauseDepth  = 16;
@@ -69,6 +69,8 @@ namespace LLUtils
                             return;
                         const std::wstring_view wideText(nativeText.data(), nativeText.size());
                         // Valid wide text needs at least as many UTF-8 bytes as source code units.
+                        // TODO: Use the remaining report budget here to avoid converting wide text
+                        // that Append will truncate when little space remains.
                         constexpr auto maxSourceCodeUnits = MaxReportBytes;
                         const auto prefixCodeUnits        = UnicodeDetail::FindTruncationBoundary(wideText,
                                                                                                   maxSourceCodeUnits);
@@ -78,7 +80,7 @@ namespace LLUtils
                         }
                         catch (const std::invalid_argument&)
                         {
-                            Append("[invalid path]");
+                            Append("[invalid text]");
                         }
                         fTruncated = fTruncated || prefixCodeUnits < nativeText.size();
                     }
@@ -171,6 +173,25 @@ namespace LLUtils
 
             void Chain(std::exception_ptr exception, std::size_t depth = 0)
             {
+                const auto nestedCause = [](const std::exception_ptr& current) {
+                    try
+                    {
+                        std::rethrow_exception(current);
+                    }
+                    catch (const std::nested_exception& nested)
+                    {
+                        return nested.nested_ptr();
+                    }
+                    catch (...)
+                    {
+                        return std::exception_ptr{};
+                    }
+                };
+                const auto standardException = [this](const std::exception& error) {
+                    Append("Standard exception: ");
+                    Append(error.what());
+                    Append("\n");
+                };
                 if (!exception && depth == 0)
                     Append("Termination without an active exception\n");
                 while (exception && depth < MaxCauseDepth && !fTruncated)
@@ -185,23 +206,45 @@ namespace LLUtils
                     catch (const Exception& error)
                     {
                         Details(error.GetDetails());
-                        cause = error.GetDetails().cause;
+                        cause = error.GetDetails().nestedException.nested_ptr();
                         if (!cause)
-                            if (const auto* nested = dynamic_cast<const std::nested_exception*>(&error))
-                                cause = nested->nested_ptr();
+                            cause = nestedCause(exception);
+                    }
+                    // Catch the mixin before std::exception. This avoids RTTI cross-casts (which
+                    // are unreliable with clang-cl) and handles wrappers around either base type.
+                    catch (const std::nested_exception& nested)
+                    {
+                        cause = nested.nested_ptr();
+                        try
+                        {
+                            std::rethrow_exception(exception);
+                        }
+                        catch (const std::system_error& error)
+                        {
+                            standardException(error);
+                            SystemCode(error.code());
+                            Append("\n");
+                        }
+                        catch (const std::exception& error)
+                        {
+                            standardException(error);
+                        }
+                        catch (...)
+                        {
+                            Append("Nested non-standard exception\n");
+                        }
+                    }
+                    catch (const std::system_error& error)
+                    {
+                        standardException(error);
+                        SystemCode(error.code());
+                        Append("\n");
+                        cause = nestedCause(exception);
                     }
                     catch (const std::exception& error)
                     {
-                        Append("Standard exception: ");
-                        Append(error.what());
-                        Append("\n");
-                        if (const auto* system = dynamic_cast<const std::system_error*>(&error))
-                        {
-                            SystemCode(system->code());
-                            Append("\n");
-                        }
-                        if (const auto* nested = dynamic_cast<const std::nested_exception*>(&error))
-                            cause = nested->nested_ptr();
+                        standardException(error);
+                        cause = nestedCause(exception);
                     }
                     catch (...)
                     {
@@ -244,21 +287,21 @@ namespace LLUtils
             std::string fText{""};
             bool fTruncated = false;
         };
-    }  // namespace ExceptionFormatting
+    }  // namespace ExceptionFormatting::Detail
 
     // These functions may allocate. A noexcept reporter must send a static fallback directly
     // to its output sink if formatting fails, without trying to allocate another report.
     inline std::string FormatException(const Exception::EventArgs& details)
     {
-        ExceptionFormatting::Report report;
+        ExceptionFormatting::Detail::Report report;
         report.Details(details);
-        report.Chain(details.cause, 1);
+        report.Chain(details.nestedException.nested_ptr(), 1);
         return report.Take();
     }
 
     inline std::string FormatException(std::exception_ptr exception)
     {
-        ExceptionFormatting::Report report;
+        ExceptionFormatting::Detail::Report report;
         report.Chain(std::move(exception));
         return report.Take();
     }
@@ -266,7 +309,7 @@ namespace LLUtils
     inline native_string_type Exception::FormatStackTrace(const PlatformUtility::StackTrace& stackTrace,
                                                           uint16_t maxDepth)
     {
-        ExceptionFormatting::Report report;
+        ExceptionFormatting::Detail::Report report;
         report.Stack(stackTrace, maxDepth);
         return StringUtility::ToNativeString(report.Take());
     }
