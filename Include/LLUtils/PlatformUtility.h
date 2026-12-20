@@ -32,6 +32,8 @@ SOFTWARE.
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <system_error>
+#include <string>
 #include "Platform.h"
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32
 #include <Windows.h>
@@ -43,13 +45,13 @@ SOFTWARE.
 #include <cxxabi.h>   // for __cxa_demangle
 #include <sys/resource.h>
 #include <mutex>
-#include <algorithm>
 #include <limits>
 #include <time.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
 #if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
 #include <elfutils/libdwfl.h>
+#include <pthread.h>
 #endif
 #endif
 
@@ -133,10 +135,21 @@ namespace LLUtils
         static StackTrace GetCallStack(int framesToSkip = 0)
         {
             constexpr std::size_t MaxFrames = 64;
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX && defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) &&                  \
+    LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+            struct SourceLookupThreadError final : std::system_error
+            {
+                using std::system_error::system_error;
+            };
+#endif
             const auto skip                 = static_cast<std::size_t>((std::max) (framesToSkip, 0));
             if (skip >= MaxFrames)
                 return StackTrace(0);
             std::array<void*, MaxFrames> addresses{};
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX && defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) &&                  \
+    LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+            std::array<std::uintptr_t, MaxFrames> frameCfas{};
+#endif
             StackTrace stackTrace(0);
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32
             const auto frames = CaptureStackBackTrace(0, static_cast<DWORD>(addresses.size()), addresses.data(),
@@ -145,16 +158,29 @@ namespace LLUtils
             struct FrameCollector
             {
                 void** addresses     = nullptr;
+#if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+                std::uintptr_t* cfas = nullptr;
+#endif
                 std::size_t count    = 0;
                 std::size_t capacity = 0;
             };
             const auto collectFrame = [](_Unwind_Context* context, void* arg) -> _Unwind_Reason_Code {
                 auto* collector = static_cast<FrameCollector*>(arg);
                 if (collector->count < collector->capacity)
-                    collector->addresses[collector->count++] = reinterpret_cast<void*>(_Unwind_GetIP(context));
+                {
+                    const auto index = collector->count++;
+                    collector->addresses[index] = reinterpret_cast<void*>(_Unwind_GetIP(context));
+#if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+                    collector->cfas[index] = static_cast<std::uintptr_t>(_Unwind_GetCFA(context));
+#endif
+                }
                 return collector->count >= collector->capacity ? _URC_END_OF_STACK : _URC_NO_REASON;
             };
+#if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+            FrameCollector collector{addresses.data(), frameCfas.data(), 0, addresses.size()};
+#else
             FrameCollector collector{addresses.data(), 0, addresses.size()};
+#endif
             _Unwind_Backtrace(collectFrame, &collector);
             const auto frames = static_cast<int>(collector.count);
 #else
@@ -285,45 +311,166 @@ namespace LLUtils
                     }
                 }
 #if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
-                // elfutils does not promise thread safety for libdwfl; stack traces are often
-                // captured concurrently, so serialize the process-wide module lookup.
-                static std::mutex dwflMutex;
-                const std::lock_guard<std::mutex> lock(dwflMutex);
-                static char* debuginfoPath = nullptr;
-                static const Dwfl_Callbacks callbacks = [] {
-                    Dwfl_Callbacks result{};
-                    result.find_elf       = dwfl_linux_proc_find_elf;
-                    result.find_debuginfo = dwfl_standard_find_debuginfo;
-                    // The standard callback reads this path slot while searching for debug files.
-                    result.debuginfo_path = &debuginfoPath;
-                    return result;
-                }();
-                std::unique_ptr<Dwfl, decltype(&dwfl_end)> dwfl(dwfl_begin(&callbacks), &dwfl_end);
-                if (dwfl && dwfl_linux_proc_report(dwfl.get(), getpid()) == 0 &&
-                    dwfl_report_end(dwfl.get(), nullptr, nullptr) == 0)
-                {
-                    for (auto& entry : stackTrace)
+                const auto resolveSourceInfo = [](void* context) noexcept -> void* {
+                    try
                     {
-                        const auto address = static_cast<Dwarf_Addr>(entry.address == 0 ? 0 : entry.address - 1);
-                        auto* module     = dwfl_addrmodule(dwfl.get(), address);
-                        auto* line       = module == nullptr ? nullptr : dwfl_module_getsrc(module, address);
-                        if (line == nullptr)
-                            continue;
-                        Dwarf_Addr lineAddress{};
-                        int lineNumber{};
-                        const auto* file = dwfl_lineinfo(line, &lineAddress, &lineNumber, nullptr, nullptr, nullptr);
-                        if (file != nullptr)
-                            entry.sourceFileName = file;
-                        if (lineNumber > 0)
-                            entry.line = static_cast<uint32_t>(lineNumber);
-                        const auto displacement = address >= lineAddress ? address - lineAddress : Dwarf_Addr{};
-                        if (displacement <= std::numeric_limits<uint32_t>::max())
-                            entry.displacement = static_cast<uint32_t>(displacement);
+                        auto& trace = *static_cast<StackTrace*>(context);
+                        // elfutils does not promise thread safety for libdwfl; serialize the
+                        // process-wide module lookup because stack traces can be captured concurrently.
+                        static std::mutex dwflMutex;
+                        const std::lock_guard<std::mutex> lock(dwflMutex);
+                        static char* debuginfoPath = nullptr;
+                        static const Dwfl_Callbacks callbacks = [] {
+                            Dwfl_Callbacks result{};
+                            result.find_elf       = dwfl_linux_proc_find_elf;
+                            result.find_debuginfo = dwfl_standard_find_debuginfo;
+                            // The standard callback reads this path slot while searching for debug files.
+                            result.debuginfo_path = &debuginfoPath;
+                            return result;
+                        }();
+                        std::unique_ptr<Dwfl, decltype(&dwfl_end)> dwfl(dwfl_begin(&callbacks), &dwfl_end);
+                        if (dwfl && dwfl_linux_proc_report(dwfl.get(), getpid()) == 0 &&
+                            dwfl_report_end(dwfl.get(), nullptr, nullptr) == 0)
+                        {
+                            for (auto& entry : trace)
+                            {
+                                const auto address = static_cast<Dwarf_Addr>(entry.address == 0 ? 0 : entry.address - 1);
+                                auto* module     = dwfl_addrmodule(dwfl.get(), address);
+                                auto* line       = module == nullptr ? nullptr : dwfl_module_getsrc(module, address);
+                                if (line == nullptr)
+                                    continue;
+                                Dwarf_Addr lineAddress{};
+                                int lineNumber{};
+                                const auto* file = dwfl_lineinfo(line, &lineAddress, &lineNumber, nullptr, nullptr, nullptr);
+                                if (file != nullptr)
+                                    entry.sourceFileName = file;
+                                if (lineNumber > 0)
+                                    entry.line = static_cast<uint32_t>(lineNumber);
+                                const auto displacement = address >= lineAddress ? address - lineAddress : Dwarf_Addr{};
+                                if (displacement <= std::numeric_limits<uint32_t>::max())
+                                    entry.displacement = static_cast<uint32_t>(displacement);
+                            }
+                        }
                     }
+                    catch (...)
+                    { /* Keep raw addresses if optional source lookup fails. */
+                    }
+                    return nullptr;
+                };
+                // Stack-watermark experiments in Void Linux musl (GCC 14.2.1 / Clang 21.1.8,
+                // elfutils 0.197) measured the DWARF lookup increment at 152,736–153,032 bytes.
+                // GCC 14.2.1 on Void glibc (elfutils 0.195) measured 152,769 bytes. Across caller
+                // depths 0–64 and synthetic frames 256 B–16 KiB, that increment stayed constant.
+                // The benchmark compares real GetCallStack() runs with and without DWARF lookup.
+                constexpr std::size_t MeasuredDwarfLookupStackBytes = 153'032;
+                constexpr std::size_t SafetyMarginPercent           = 50;
+                constexpr std::size_t BudgetRoundingBytes            = 64 * 1024;
+                constexpr std::size_t DwarfLookupHeadroomBytes       = [] {
+                    constexpr auto withMargin = (MeasuredDwarfLookupStackBytes * (100 + SafetyMarginPercent) + 99) / 100;
+                    return ((withMargin + BudgetRoundingBytes - 1) / BudgetRoundingBytes) * BudgetRoundingBytes;
+                }();
+
+                // Planning estimate from the thread's starting point: 153,032 B for DWARF plus
+                // 64 frames × 1,024 B = 218,568 B; with the 50% margin that is 327,852 B, rounded
+                // up to 384 KiB. At this call site, existing caller frames have already consumed
+                // stack and are reflected in the CFA-to-boundary measurement below, so do not add
+                // them a second time to the runtime headroom threshold.
+                std::size_t currentStackHeadroom{};
+                bool hasReliableHeadroom = false;
+#if defined(__x86_64__) || defined(__aarch64__)
+                // CFA is the unwinder's call-site stack coordinate, not a bit-precise live-SP
+                // snapshot. On the validated downward-growing ABIs it is a very accurate
+                // approximation of remaining headroom; uncertain measurements always use a helper.
+                pthread_attr_t currentAttributes{};
+                if (pthread_getattr_np(pthread_self(), &currentAttributes) == 0)
+                {
+                    void* stackBase{};
+                    std::size_t stackSize{};
+                    const auto stackQuery = pthread_attr_getstack(&currentAttributes, &stackBase, &stackSize);
+                    pthread_attr_destroy(&currentAttributes);
+                    if (stackQuery == 0 && collector.count != 0)
+                    {
+                        const auto stackLow  = reinterpret_cast<std::uintptr_t>(stackBase);
+                        const auto currentCfa = frameCfas[0];
+                        if (currentCfa >= stackLow && currentCfa - stackLow <= stackSize)
+                        {
+                            currentStackHeadroom = currentCfa - stackLow;
+                            hasReliableHeadroom  = true;
+                        }
+                    }
+                }
+#endif
+                if (hasReliableHeadroom && currentStackHeadroom >= DwarfLookupHeadroomBytes)
+                    resolveSourceInfo(&stackTrace);
+                else
+                {
+                    // The CFA or stack bounds may be unavailable, or the caller may have too little
+                    // headroom. Resolve the captured addresses on a helper with the measured budget.
+                    struct HelperRequirement
+                    {
+                        std::size_t requiredBytes;
+                        std::size_t callerHeadroom;
+                        std::size_t measuredPeakBytes;
+                        bool hasReliableHeadroom;
+
+                        std::string operator()() const
+                        {
+                            std::string details = "required helper stack " + std::to_string(requiredBytes) +
+                                                  " bytes; caller headroom ";
+                            details += hasReliableHeadroom ? std::to_string(callerHeadroom) : "unavailable";
+                            details += " bytes; measured DWARF peak " + std::to_string(measuredPeakBytes) +
+                                       " bytes; safety margin 50%, rounded up to 64 KiB";
+                            return details; }
+                    } helperRequirement{DwarfLookupHeadroomBytes, currentStackHeadroom,
+                                        MeasuredDwarfLookupStackBytes, hasReliableHeadroom};
+                    struct ThreadAttributes
+                    {
+                        pthread_attr_t value{};
+                        int initError = pthread_attr_init(&value);
+                        ~ThreadAttributes()
+                        {
+                            if (initError == 0)
+                                pthread_attr_destroy(&value);
+                        }
+                    } attributes;
+                    if (attributes.initError != 0)
+                    {
+                        throw SourceLookupThreadError(attributes.initError, std::generic_category(),
+                                                      "GetCallStack: pthread_attr_init failed for DWARF lookup; " +
+                                                          helperRequirement());
+                    }
+                    const auto stackSizeError =
+                        pthread_attr_setstacksize(&attributes.value, DwarfLookupHeadroomBytes);
+                    if (stackSizeError != 0)
+                    {
+                        throw SourceLookupThreadError(stackSizeError, std::generic_category(),
+                                                      "GetCallStack: pthread_attr_setstacksize failed for DWARF "
+                                                      "lookup; " + helperRequirement());
+                    }
+                    pthread_t resolver{};
+                    const auto createError =
+                        pthread_create(&resolver, &attributes.value, resolveSourceInfo, &stackTrace);
+                    if (createError != 0)
+                    {
+                        throw SourceLookupThreadError(createError, std::generic_category(),
+                                                      "GetCallStack: pthread_create failed for DWARF lookup; " +
+                                                          helperRequirement());
+                    }
+                    // A failed join would leave the worker referencing stackTrace. The thread was
+                    // created with a valid joinable ID, so failure here is an invariant violation.
+                    if (pthread_join(resolver, nullptr) != 0)
+                        std::terminate();
                 }
 #endif
     #endif
             }
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX && defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) &&                  \
+    LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+            catch (const SourceLookupThreadError&)
+            {
+                throw;
+            }
+#endif
             catch (...)
             { /* Preserve captured addresses if optional enrichment fails. */
             }

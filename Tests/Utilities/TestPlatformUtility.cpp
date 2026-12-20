@@ -2,24 +2,39 @@
 #include <LLUtils/PlatformUtility.h>
 #include "../Support/AllocFailure.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <tuple>
 #include <vector>
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
     #include <cstdio>
     #include <dlfcn.h>
+    #include <pthread.h>
     #include <thread>
+    #include <sys/wait.h>
+    #include <unistd.h>
 
 namespace
 {
+    enum class PthreadFailure
+    {
+        None,
+        AttrInit,
+        AttrSetStackSize,
+        Create,
+        Join
+    };
     std::atomic<bool> failPopen{false};
     enum class DladdrMode
     {
@@ -27,7 +42,14 @@ namespace
         Synthetic
     };
     std::atomic<DladdrMode> dladdrMode{DladdrMode::Real};
+    std::atomic<bool> monitorPthreadCreate{false};
+    std::atomic<PthreadFailure> pthreadFailure{PthreadFailure::None};
+    std::atomic<unsigned> monitoredPthreadCreateCalls{0};
 }  // namespace
+
+#if defined(LLUTILS_TEST_GCOV)
+extern "C" void __gcov_dump(void);
+#endif
 
 extern "C" FILE* __real_popen(const char* command, const char* type);
 extern "C" FILE* __wrap_popen(const char* command, const char* type)
@@ -53,6 +75,92 @@ extern "C" int __wrap_dladdr(const void* address, Dl_info* info)
         return 1;
     }
     return __real_dladdr(address, info);
+}
+
+extern "C" int __real_pthread_create(pthread_t* thread, const pthread_attr_t* attributes,
+                                     void* (*startRoutine)(void*), void* argument);
+extern "C" int __real_pthread_attr_init(pthread_attr_t* attributes);
+extern "C" int __real_pthread_attr_setstacksize(pthread_attr_t* attributes, std::size_t stackSize);
+extern "C" int __real_pthread_join(pthread_t thread, void** result);
+extern "C" int __wrap_pthread_attr_init(pthread_attr_t* attributes)
+{
+    if (pthreadFailure.load(std::memory_order_relaxed) == PthreadFailure::AttrInit)
+        return ENOMEM;
+    return __real_pthread_attr_init(attributes);
+}
+extern "C" int __wrap_pthread_attr_setstacksize(pthread_attr_t* attributes, std::size_t stackSize)
+{
+    if (pthreadFailure.load(std::memory_order_relaxed) == PthreadFailure::AttrSetStackSize)
+        return EINVAL;
+    return __real_pthread_attr_setstacksize(attributes, stackSize);
+}
+extern "C" int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attributes,
+                                     void* (*startRoutine)(void*), void* argument)
+{
+    if (monitorPthreadCreate.load(std::memory_order_relaxed))
+    {
+        monitoredPthreadCreateCalls.fetch_add(1, std::memory_order_relaxed);
+        if (pthreadFailure.load(std::memory_order_relaxed) == PthreadFailure::Create)
+            return EAGAIN;
+    }
+    return __real_pthread_create(thread, attributes, startRoutine, argument);
+}
+extern "C" int __wrap_pthread_join(pthread_t thread, void** result)
+{
+    const auto actualResult = __real_pthread_join(thread, result);
+    if (actualResult == 0 && pthreadFailure.load(std::memory_order_relaxed) == PthreadFailure::Join)
+        return EINVAL;
+    return actualResult;
+}
+
+struct HelperFailureResult
+{
+    PthreadFailure failure{};
+    int errorCode{};
+    std::string errorMessage;
+    unsigned helperCreateCalls{};
+};
+
+void* CaptureWithInjectedHelperFailure(void* context)
+{
+    auto& result = *static_cast<HelperFailureResult*>(context);
+    monitoredPthreadCreateCalls.store(0, std::memory_order_relaxed);
+    monitorPthreadCreate.store(true, std::memory_order_relaxed);
+    pthreadFailure.store(result.failure, std::memory_order_relaxed);
+    try
+    {
+        static_cast<void>(LLUtils::PlatformUtility::GetCallStack(0));
+    }
+    catch (const std::system_error& error)
+    {
+        result.errorCode    = error.code().value();
+        result.errorMessage = error.what();
+    }
+    catch (...)
+    {
+        result.errorCode = -1;
+    }
+    pthreadFailure.store(PthreadFailure::None, std::memory_order_relaxed);
+    monitorPthreadCreate.store(false, std::memory_order_relaxed);
+    result.helperCreateCalls = monitoredPthreadCreateCalls.load(std::memory_order_relaxed);
+    return nullptr;
+}
+
+HelperFailureResult RunInjectedHelperFailure(PthreadFailure failure)
+{
+    HelperFailureResult result{failure};
+    pthread_attr_t attributes{};
+    if (pthread_attr_init(&attributes) != 0 || pthread_attr_setstacksize(&attributes, 128 * 1024) != 0)
+        return result;
+
+    pthread_t worker{};
+    const auto createError = pthread_create(&worker, &attributes, CaptureWithInjectedHelperFailure, &result);
+    pthread_attr_destroy(&attributes);
+    if (createError == 0)
+        pthread_join(worker, nullptr);
+    else
+        result.errorCode = createError;
+    return result;
 }
 #endif
 
@@ -108,14 +216,146 @@ namespace
     {
         return PlatformUtility::GetCallStack(0);
     }
+
+    bool HasTestSourceLocation(const PlatformUtility::StackTrace& stack)
+    {
+        return std::any_of(stack.begin(), stack.end(), [](const auto& entry) {
+            return entry.sourceFileName.find("TestPlatformUtility.cpp") != native_string_type::npos && entry.line != 0;
+        });
+    }
+
+    struct StackCaptureResult
+    {
+        std::size_t stackSize{};
+        unsigned helperCreateCalls{};
+        bool hasSourceLocation{};
+        int error{};
+    };
+
+    void* CaptureOnCurrentStack(void* context)
+    {
+        auto& result = *static_cast<StackCaptureResult*>(context);
+        pthread_attr_t currentAttributes{};
+        result.error = pthread_getattr_np(pthread_self(), &currentAttributes);
+        if (result.error != 0)
+            return nullptr;
+        result.error = pthread_attr_getstacksize(&currentAttributes, &result.stackSize);
+        pthread_attr_destroy(&currentAttributes);
+        if (result.error != 0)
+            return nullptr;
+
+        monitoredPthreadCreateCalls.store(0, std::memory_order_relaxed);
+        monitorPthreadCreate.store(true, std::memory_order_relaxed);
+        try
+        {
+            const auto stack = PlatformUtility::GetCallStack(0);
+            result.hasSourceLocation = HasTestSourceLocation(stack);
+        }
+        catch (...)
+        {
+            result.error = -1;
+        }
+        monitorPthreadCreate.store(false, std::memory_order_relaxed);
+        result.helperCreateCalls = monitoredPthreadCreateCalls.load(std::memory_order_relaxed);
+        return nullptr;
+    }
+
+    StackCaptureResult CaptureWithStackSize(std::size_t stackSize)
+    {
+        StackCaptureResult result;
+        pthread_attr_t attributes{};
+        result.error = pthread_attr_init(&attributes);
+        if (result.error != 0)
+            return result;
+        result.error = pthread_attr_setstacksize(&attributes, stackSize);
+        if (result.error != 0)
+        {
+            pthread_attr_destroy(&attributes);
+            return result;
+        }
+
+        pthread_t worker{};
+        result.error = pthread_create(&worker, &attributes, CaptureOnCurrentStack, &result);
+        pthread_attr_destroy(&attributes);
+        if (result.error == 0)
+            result.error = pthread_join(worker, nullptr);
+        return result;
+    }
 }  // namespace
 
 TEST_CASE("PlatformUtility GetCallStack resolves Linux source file and line", "[utilities][platform]")
 {
     const auto stack = CaptureStackForSourceLocationTest();
-    CHECK(std::any_of(stack.begin(), stack.end(), [](const PlatformUtility::StackTraceEntry& entry) {
-        return entry.sourceFileName.find("TestPlatformUtility.cpp") != native_string_type::npos && entry.line != 0;
-    }));
+    CHECK(HasTestSourceLocation(stack));
+}
+
+TEST_CASE("PlatformUtility GetCallStack uses caller headroom when it is sufficient", "[utilities][platform]")
+{
+    const auto result = CaptureWithStackSize(1024 * 1024);
+    REQUIRE(result.error == 0);
+    CHECK(result.stackSize >= 1024 * 1024);
+#if defined(__x86_64__) || defined(__aarch64__)
+    CHECK(result.helperCreateCalls == 0);
+#else
+    CHECK(result.helperCreateCalls == 1);
+#endif
+    CHECK(result.hasSourceLocation);
+}
+
+TEST_CASE("PlatformUtility GetCallStack uses a helper when caller headroom is too small", "[utilities][platform]")
+{
+    const auto result = CaptureWithStackSize(128 * 1024);
+    REQUIRE(result.error == 0);
+    CHECK(result.helperCreateCalls == 1);
+    CHECK(result.hasSourceLocation);
+}
+
+TEST_CASE("PlatformUtility GetCallStack reports helper setup and creation failures", "[utilities][platform]")
+{
+    const std::array failures{
+        std::tuple{PthreadFailure::AttrInit, ENOMEM, "pthread_attr_init failed for DWARF lookup"},
+        std::tuple{PthreadFailure::AttrSetStackSize, EINVAL, "pthread_attr_setstacksize failed for DWARF lookup"},
+        std::tuple{PthreadFailure::Create, EAGAIN, "pthread_create failed for DWARF lookup"}};
+    for (const auto& [failure, expectedCode, expectedMessage] : failures)
+    {
+        const auto result = RunInjectedHelperFailure(failure);
+        CHECK(result.errorCode == expectedCode);
+        CHECK(result.errorMessage.find(expectedMessage) != std::string::npos);
+        CHECK(result.errorMessage.find("262144 bytes") != std::string::npos);
+        CHECK(result.helperCreateCalls == (failure == PthreadFailure::Create ? 1 : 0));
+    }
+}
+
+TEST_CASE("PlatformUtility GetCallStack terminates if helper join fails", "[utilities][platform]")
+{
+    const auto child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0)
+    {
+        std::set_terminate([]() noexcept {
+#if defined(LLUTILS_TEST_GCOV)
+            // terminate() ends the child before normal gcov shutdown can persist this invariant branch.
+            __gcov_dump();
+#endif
+            _exit(104);
+        });
+        HelperFailureResult result{PthreadFailure::Join};
+        pthread_attr_t attributes{};
+        if (pthread_attr_init(&attributes) != 0 || pthread_attr_setstacksize(&attributes, 128 * 1024) != 0)
+            _exit(101);
+        pthread_t worker{};
+        const auto createError = pthread_create(&worker, &attributes, CaptureWithInjectedHelperFailure, &result);
+        pthread_attr_destroy(&attributes);
+        if (createError != 0)
+            _exit(102);
+        pthread_join(worker, nullptr);
+        _exit(103);
+    }
+
+    int status{};
+    REQUIRE(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 104);
 }
 #endif
 
