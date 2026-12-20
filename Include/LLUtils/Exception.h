@@ -91,7 +91,7 @@ namespace LLUtils
             Worker
         };
 
-        // Text is UTF-8. A cause owns the original exception, including foreign dynamic types.
+        // Text is UTF-8. Nested exception state preserves the original exception, including foreign types.
         struct EventArgs
         {
             ErrorCode errorCode{};
@@ -103,7 +103,9 @@ namespace LLUtils
             Mode exceptionmode{};
             std::source_location source{};
             std::error_code systemError;
-            std::exception_ptr cause;
+            // Live listeners receive EventArgs during Exception construction, before a
+            // std::throw_with_nested wrapper could exist; keep the cause in their snapshot.
+            std::nested_exception nestedException;
             // Origin is captured once; reporting or wrapping on another thread does not change it.
             std::uint64_t threadId{};
             ThreadRole threadRole{};
@@ -179,7 +181,7 @@ namespace LLUtils
                   Mode exceptionMode, int callStackLevel = 2,
                   std::source_location source = std::source_location::current())
             : Exception(errorCode, std::move(function), std::move(description),
-                        systemError ? LastSystemError() : std::error_code{}, exceptionMode, callStackLevel, source, {})
+                        systemError ? LastSystemError() : std::error_code{}, exceptionMode, callStackLevel, source)
         {
         }
 
@@ -197,18 +199,17 @@ namespace LLUtils
                                                        std::source_location source = std::source_location::current())
         {
             return Exception(ErrorCode::SystemError, source.function_name(), std::move(description), code,
-                             Mode::Exception, 2, source, {});
+                             Mode::Exception, 2, source);
         }
 
         [[noreturn]] static void Rethrow(ErrorCode code, TextArgument description,
                                          std::source_location source = std::source_location::current())
         {
-            auto cause = std::current_exception();
-            if (!cause)
+            if (!std::current_exception())
                 throw Exception(ErrorCode::InvalidState, source.function_name(),
-                                "Exception::Rethrow requires an active exception", {}, Mode::Exception, 2, source, {});
-            throw Exception(code, source.function_name(), std::move(description), {}, Mode::Exception, 2, source,
-                            std::move(cause));
+                                "Exception::Rethrow requires an active exception", {}, Mode::Exception, 2, source);
+            // EventArgs captures the active exception through std::nested_exception.
+            throw Exception(code, source.function_name(), std::move(description), {}, Mode::Exception, 2, source);
         }
 
         [[nodiscard]] static constexpr std::string_view ExceptionErrorCodeToString(ErrorCode errorCode) noexcept
@@ -239,7 +240,7 @@ namespace LLUtils
         }
 
         Exception(ErrorCode errorCode, TextArgument function, TextArgument description, std::error_code systemError,
-                  Mode exceptionMode, int callStackLevel, std::source_location source, std::exception_ptr cause)
+                  Mode exceptionMode, int callStackLevel, std::source_location source)
         {
             const auto threadId     = PlatformUtility::GetCurrentThreadId();
             const auto mainThreadId = sMainThreadId.load(std::memory_order_relaxed);
@@ -254,7 +255,6 @@ namespace LLUtils
             details->exceptionmode = exceptionMode;
             details->source        = source;
             details->systemError   = systemError;
-            details->cause         = std::move(cause);
             details->threadId      = threadId;
             details->threadRole    = threadRole;
             // Once the basic error exists, optional enrichment must not replace it.
