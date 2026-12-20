@@ -12,9 +12,11 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
     #include <cstdio>
     #include <dlfcn.h>
+    #include <thread>
 
 namespace
 {
@@ -91,6 +93,28 @@ TEST_CASE("PlatformUtility GetCallStack enriches frame symbols", "[utilities][pl
     REQUIRE_FALSE(stack.empty());
     REQUIRE(std::any_of(stack.begin(), stack.end(), [](const PlatformUtility::StackTraceEntry& entry) {
         return !entry.moduleName.empty() || !entry.name.empty();
+    }));
+}
+#endif
+
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX && defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) &&                  \
+    LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+namespace
+{
+    #if defined(__GNUC__) || defined(__clang__)
+        __attribute__((noinline))
+    #endif
+    PlatformUtility::StackTrace CaptureStackForSourceLocationTest()
+    {
+        return PlatformUtility::GetCallStack(0);
+    }
+}  // namespace
+
+TEST_CASE("PlatformUtility GetCallStack resolves Linux source file and line", "[utilities][platform]")
+{
+    const auto stack = CaptureStackForSourceLocationTest();
+    CHECK(std::any_of(stack.begin(), stack.end(), [](const PlatformUtility::StackTraceEntry& entry) {
+        return entry.sourceFileName.find("TestPlatformUtility.cpp") != native_string_type::npos && entry.line != 0;
     }));
 }
 #endif
@@ -342,6 +366,31 @@ TEST_CASE("PlatformUtility CreateDIB zero size produces header only", "[utilitie
 #endif
 
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
+#if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+TEST_CASE("PlatformUtility GetCallStack handles concurrent source lookups", "[utilities][platform]")
+{
+    constexpr uint32_t ThreadCount = 8;
+    constexpr uint32_t CallsPerThread = 4;
+    std::atomic<uint32_t> successfulCalls{};
+    std::vector<std::thread> workers;
+    workers.reserve(ThreadCount);
+    for (uint32_t threadIndex = 0; threadIndex < ThreadCount; ++threadIndex)
+    {
+        workers.emplace_back([&] {
+            for (uint32_t callIndex = 0; callIndex < CallsPerThread; ++callIndex)
+            {
+                if (!PlatformUtility::GetCallStack(0).empty())
+                    successfulCalls.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& worker : workers)
+        worker.join();
+
+    CHECK(successfulCalls.load(std::memory_order_relaxed) == ThreadCount * CallsPerThread);
+}
+#endif
+
 TEST_CASE("PlatformUtility GetCPUCoresInfo propagates popen failure", "[utilities] [platform]")
 {
     failPopen.store(true);
@@ -360,6 +409,7 @@ TEST_CASE("PlatformUtility GetCPUCoresInfo propagates popen failure", "[utilitie
     CHECK(result);
 }
 
+#if defined(LLUTILS_ENABLE_DEBUG_SYMBOLS) && LLUTILS_ENABLE_DEBUG_SYMBOLS == 1
 TEST_CASE("PlatformUtility GetCallStack demangles dladdr symbols", "[utilities] [platform]")
 {
     dladdrMode.store(DladdrMode::Synthetic);
@@ -369,6 +419,7 @@ TEST_CASE("PlatformUtility GetCallStack demangles dladdr symbols", "[utilities] 
     CHECK(stack.front().moduleName == "libexample-long-module-name.so");
     CHECK(stack.front().name == "foo()");
 }
+#endif
 
 TEST_CASE("PlatformUtility GetCallStack survives enrichment allocation failures", "[utilities] [platform]")
 {
