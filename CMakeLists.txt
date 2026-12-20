@@ -17,6 +17,7 @@ file(GLOB_RECURSE llutils_header_files
 option(LLUTILS_BUILD_TESTS "Build LLUtils tests" ${LLUTILS_TOP_LEVEL})
 
 option(LLUTILS_ENABLE_DEBUG_SYMBOLS "Enable LLUtils stack-symbol support" ON)
+option(LLUTILS_ENABLE_LINUX_SOURCE_INFO "Enable Linux stack file and line lookup using elfutils libdw" ON)
 
 add_library(LLUtils INTERFACE)
 # Public headers use std::to_underlying and string resize_and_overwrite.
@@ -38,6 +39,12 @@ if (LLUTILS_ENABLE_DEBUG_SYMBOLS)
 
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
         target_link_libraries(LLUtils INTERFACE dbghelp.lib)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LLUTILS_ENABLE_LINUX_SOURCE_INFO)
+        find_package(Threads REQUIRED)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(LLUTILS_LIBDW REQUIRED IMPORTED_TARGET libdw)
+        target_compile_definitions(LLUtils INTERFACE LLUTILS_ENABLE_LINUX_SOURCE_INFO=1)
+        target_link_libraries(LLUtils INTERFACE PkgConfig::LLUTILS_LIBDW Threads::Threads)
     endif()
 endif()
 
