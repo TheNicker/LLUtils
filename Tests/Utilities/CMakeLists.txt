@@ -43,7 +43,7 @@ endif()
 
 # Compile-gate: every public header must compile in the test suite.
 add_executable(tests_all_headers TestAllHeaders.cpp)
-target_link_libraries(tests_all_headers PRIVATE Catch2::Catch2WithMain LLUtils::LLUtils)
+target_link_libraries(tests_all_headers PRIVATE LLUtils::LLUtils)
 set_target_properties(tests_all_headers PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED YES)
-add_test(NAME llutils.all_headers COMMAND tests_all_headers --reporter compact)
+add_test(NAME llutils.all_headers COMMAND tests_all_headers)
 set_tests_properties(llutils.all_headers PROPERTIES LABELS "LLUtils;Utilities")
