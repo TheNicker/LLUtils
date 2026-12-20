@@ -134,345 +134,76 @@ namespace LLUtils
         // addresses remain useful when symbols are disabled, busy, or unavailable.
         static StackTrace GetCallStack(int framesToSkip = 0)
         {
-            constexpr std::size_t MaxFrames = 64;
-#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX && defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) &&                  \
-    LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
-            struct SourceLookupThreadError final : std::system_error
-            {
-                using std::system_error::system_error;
-            };
-#endif
-            const auto skip                 = static_cast<std::size_t>((std::max) (framesToSkip, 0));
-            if (skip >= MaxFrames)
+            const auto skip = static_cast<std::size_t>((std::max) (framesToSkip, 0));
+            if (skip >= MaxStackFrames)
                 return StackTrace(0);
-            std::array<void*, MaxFrames> addresses{};
-#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX && defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) &&                  \
+            std::array<void*, MaxStackFrames> addresses{};
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX && defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) &&                         \
     LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
-            std::array<std::uintptr_t, MaxFrames> frameCfas{};
+            std::array<std::uintptr_t, MaxStackFrames> frameCfas{};
 #endif
             StackTrace stackTrace(0);
+            std::size_t capturedFrameCount{};
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32
-            const auto frames = CaptureStackBackTrace(0, static_cast<DWORD>(addresses.size()), addresses.data(),
-                                                      nullptr);
+            capturedFrameCount = CaptureStackBackTrace(0, static_cast<DWORD>(addresses.size()), addresses.data(),
+                                                       nullptr);
 #elif LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
             struct FrameCollector
             {
-                void** addresses     = nullptr;
-#if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+                void** addresses = nullptr;
+    #if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
                 std::uintptr_t* cfas = nullptr;
-#endif
+    #endif
                 std::size_t count    = 0;
                 std::size_t capacity = 0;
             };
-            const auto collectFrame = [](_Unwind_Context* context, void* arg) -> _Unwind_Reason_Code {
+            const auto collectFrame = [](_Unwind_Context* context, void* arg) -> _Unwind_Reason_Code
+            {
                 auto* collector = static_cast<FrameCollector*>(arg);
                 if (collector->count < collector->capacity)
                 {
-                    const auto index = collector->count++;
+                    const auto index            = collector->count++;
                     collector->addresses[index] = reinterpret_cast<void*>(_Unwind_GetIP(context));
-#if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+    #if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
                     collector->cfas[index] = static_cast<std::uintptr_t>(_Unwind_GetCFA(context));
-#endif
+    #endif
                 }
                 return collector->count >= collector->capacity ? _URC_END_OF_STACK : _URC_NO_REASON;
             };
-#if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+    #if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
             FrameCollector collector{addresses.data(), frameCfas.data(), 0, addresses.size()};
-#else
+    #else
             FrameCollector collector{addresses.data(), 0, addresses.size()};
-#endif
+    #endif
             _Unwind_Backtrace(collectFrame, &collector);
-            const auto frames = static_cast<int>(collector.count);
-#else
-            constexpr int frames = 0;
+            capturedFrameCount = collector.count;
 #endif
-            const auto count = static_cast<std::size_t>((std::max) (static_cast<int>(frames), 0));
-            stackTrace.reserve(count - (std::min) (skip, count));
-            for (auto index = (std::min) (skip, count); index < count; ++index)
+            const auto firstFrame = (std::min) (skip, capturedFrameCount);
+            stackTrace.reserve(capturedFrameCount - firstFrame);
+            for (auto index = firstFrame; index < capturedFrameCount; ++index)
                 stackTrace.emplace_back().address = reinterpret_cast<std::uintptr_t>(addresses[index]);
 
 #if defined(LLUTILS_ENABLE_DEBUG_SYMBOLS) && LLUTILS_ENABLE_DEBUG_SYMBOLS == 1
             try
             {
     #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32
-                // DbgHelp is process-wide. Keep the existing cross-module lock name, but do
-                // not wait for another failing thread, or use DbgHelp after a lock failure.
-                struct SymbolSession
-                {
-                    HANDLE mutex     = CreateMutexW(nullptr, FALSE, L"OIV_Symbol_Api_Mutex_Lock");
-                    HANDLE process   = GetCurrentProcess();
-                    bool locked      = false;
-                    bool initialized = false;
-                    SymbolSession()
-                    {
-                        if (mutex != nullptr)
-                        {
-                            const auto result = WaitForSingleObject(mutex, 0);
-                            locked            = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
-                            if (locked && result != WAIT_ABANDONED)
-                            {
-                                const auto initialize = [&]<typename CharT>()
-                                {
-                                    if constexpr (std::is_same_v<CharT, wchar_t>)
-                                        return SymInitializeW(process, nullptr, TRUE) != FALSE;
-                                    else
-                                        return SymInitialize(process, nullptr, TRUE) != FALSE;
-                                };
-                                initialized = initialize.template operator()<native_char_type>();
-                            }
-                        }
-                    }
-                    ~SymbolSession()
-                    {
-                        if (initialized)
-                            SymCleanup(process);
-                        if (locked)
-                            ReleaseMutex(mutex);
-                        if (mutex != nullptr)
-                            CloseHandle(mutex);
-                    }
-                } symbols;
-                if (symbols.initialized)
-                {
-                    constexpr std::size_t MaxName = 256;
-                    const auto resolveSymbols = [&]<typename CharT, typename Trace>(Trace& trace)
-                    {
-                        if constexpr (std::is_same_v<CharT, wchar_t>)
-                        {
-                            alignas(SYMBOL_INFOW)
-                                std::array<std::byte, sizeof(SYMBOL_INFOW) + MaxName * sizeof(wchar_t)> storage{};
-                            auto* symbol         = reinterpret_cast<SYMBOL_INFOW*>(storage.data());
-                            symbol->SizeOfStruct = sizeof(SYMBOL_INFOW);
-                            symbol->MaxNameLen   = MaxName;
-                            for (auto& entry : trace)
-                            {
-                                if (SymFromAddrW(symbols.process, entry.address, nullptr, symbol))
-                                    entry.name.assign(symbol->Name, symbol->NameLen);
-                                IMAGEHLP_LINEW64 line{};
-                                line.SizeOfStruct = sizeof(line);
-                                DWORD displacement{};
-                                if (SymGetLineFromAddrW64(symbols.process, entry.address, &displacement, &line))
-                                {
-                                    entry.line         = line.LineNumber;
-                                    entry.displacement = displacement;
-                                    if (line.FileName != nullptr)
-                                        entry.sourceFileName = line.FileName;
-                                }
-                                IMAGEHLP_MODULEW64 module{};
-                                module.SizeOfStruct = sizeof(module);
-                                if (SymGetModuleInfoW64(symbols.process, entry.address, &module))
-                                    entry.moduleName = module.ImageName;
-                            }
-                        }
-                        else
-                        {
-                            alignas(SYMBOL_INFO) std::array<std::byte, sizeof(SYMBOL_INFO) + MaxName> storage{};
-                            auto* symbol         = reinterpret_cast<SYMBOL_INFO*>(storage.data());
-                            symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
-                            symbol->MaxNameLen   = MaxName;
-                            for (auto& entry : trace)
-                            {
-                                if (SymFromAddr(symbols.process, entry.address, nullptr, symbol))
-                                    entry.name.assign(symbol->Name, symbol->NameLen);
-                                IMAGEHLP_LINE64 line{};
-                                line.SizeOfStruct = sizeof(line);
-                                DWORD displacement{};
-                                if (SymGetLineFromAddr64(symbols.process, entry.address, &displacement, &line))
-                                {
-                                    entry.line         = line.LineNumber;
-                                    entry.displacement = displacement;
-                                    if (line.FileName != nullptr)
-                                        entry.sourceFileName = line.FileName;
-                                }
-                                IMAGEHLP_MODULE64 module{};
-                                module.SizeOfStruct = sizeof(module);
-                                if (SymGetModuleInfo64(symbols.process, entry.address, &module))
-                                    entry.moduleName = module.ImageName;
-                            }
-                        }
-                    };
-                    resolveSymbols.template operator()<native_char_type>(stackTrace);
-                }
+                ResolveWindowsSymbols(stackTrace);
     #elif LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
-                for (auto& entry : stackTrace)
-                {
-                    Dl_info info{};
-                    if (dladdr(reinterpret_cast<void*>(entry.address), &info))
-                    {
-                        if (info.dli_fname != nullptr)
-                            entry.moduleName = info.dli_fname;
-                        if (info.dli_sname != nullptr)
-                        {
-                            int status{};
-                            const std::unique_ptr<char, decltype(&std::free)> name(
-                                abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status), &std::free);
-                            entry.name = status == 0 && name ? name.get() : info.dli_sname;
-                        }
-                    }
-                }
-#if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
-                const auto resolveSourceInfo = [](void* context) noexcept -> void* {
-                    try
-                    {
-                        auto& trace = *static_cast<StackTrace*>(context);
-                        // elfutils does not promise thread safety for libdwfl; serialize the
-                        // process-wide module lookup because stack traces can be captured concurrently.
-                        static std::mutex dwflMutex;
-                        const std::lock_guard<std::mutex> lock(dwflMutex);
-                        static char* debuginfoPath = nullptr;
-                        static const Dwfl_Callbacks callbacks = [] {
-                            Dwfl_Callbacks result{};
-                            result.find_elf       = dwfl_linux_proc_find_elf;
-                            result.find_debuginfo = dwfl_standard_find_debuginfo;
-                            // The standard callback reads this path slot while searching for debug files.
-                            result.debuginfo_path = &debuginfoPath;
-                            return result;
-                        }();
-                        std::unique_ptr<Dwfl, decltype(&dwfl_end)> dwfl(dwfl_begin(&callbacks), &dwfl_end);
-                        if (dwfl && dwfl_linux_proc_report(dwfl.get(), getpid()) == 0 &&
-                            dwfl_report_end(dwfl.get(), nullptr, nullptr) == 0)
-                        {
-                            for (auto& entry : trace)
-                            {
-                                const auto address = static_cast<Dwarf_Addr>(entry.address == 0 ? 0 : entry.address - 1);
-                                auto* module     = dwfl_addrmodule(dwfl.get(), address);
-                                auto* line       = module == nullptr ? nullptr : dwfl_module_getsrc(module, address);
-                                if (line == nullptr)
-                                    continue;
-                                Dwarf_Addr lineAddress{};
-                                int lineNumber{};
-                                const auto* file = dwfl_lineinfo(line, &lineAddress, &lineNumber, nullptr, nullptr, nullptr);
-                                if (file != nullptr)
-                                    entry.sourceFileName = file;
-                                if (lineNumber > 0)
-                                    entry.line = static_cast<uint32_t>(lineNumber);
-                                const auto displacement = address >= lineAddress ? address - lineAddress : Dwarf_Addr{};
-                                if (displacement <= std::numeric_limits<uint32_t>::max())
-                                    entry.displacement = static_cast<uint32_t>(displacement);
-                            }
-                        }
-                    }
-                    catch (...)
-                    { /* Keep raw addresses if optional source lookup fails. */
-                    }
-                    return nullptr;
-                };
-                // Stack-watermark experiments in Void Linux musl (GCC 14.2.1 / Clang 21.1.8,
-                // elfutils 0.197) measured the DWARF lookup increment at 152,736–153,032 bytes.
-                // GCC 14.2.1 on Void glibc (elfutils 0.195) measured 152,769 bytes. Across caller
-                // depths 0–64 and synthetic frames 256 B–16 KiB, that increment stayed constant.
-                // The benchmark compares real GetCallStack() runs with and without DWARF lookup.
-                constexpr std::size_t MeasuredDwarfLookupStackBytes = 153'032;
-                constexpr std::size_t SafetyMarginPercent           = 50;
-                constexpr std::size_t BudgetRoundingBytes            = 64 * 1024;
-                constexpr std::size_t DwarfLookupHeadroomBytes       = [] {
-                    constexpr auto withMargin = (MeasuredDwarfLookupStackBytes * (100 + SafetyMarginPercent) + 99) / 100;
-                    return ((withMargin + BudgetRoundingBytes - 1) / BudgetRoundingBytes) * BudgetRoundingBytes;
-                }();
-
-                // Planning estimate from the thread's starting point: 153,032 B for DWARF plus
-                // 64 frames × 1,024 B = 218,568 B; with the 50% margin that is 327,852 B, rounded
-                // up to 384 KiB. At this call site, existing caller frames have already consumed
-                // stack and are reflected in the CFA-to-boundary measurement below, so do not add
-                // them a second time to the runtime headroom threshold.
-                std::size_t currentStackHeadroom{};
-                bool hasReliableHeadroom = false;
-#if defined(__x86_64__) || defined(__aarch64__)
-                // CFA is the unwinder's call-site stack coordinate, not a bit-precise live-SP
-                // snapshot. On the validated downward-growing ABIs it is a very accurate
-                // approximation of remaining headroom; uncertain measurements always use a helper.
-                pthread_attr_t currentAttributes{};
-                if (pthread_getattr_np(pthread_self(), &currentAttributes) == 0)
-                {
-                    void* stackBase{};
-                    std::size_t stackSize{};
-                    const auto stackQuery = pthread_attr_getstack(&currentAttributes, &stackBase, &stackSize);
-                    pthread_attr_destroy(&currentAttributes);
-                    if (stackQuery == 0 && collector.count != 0)
-                    {
-                        const auto stackLow  = reinterpret_cast<std::uintptr_t>(stackBase);
-                        const auto currentCfa = frameCfas[0];
-                        if (currentCfa >= stackLow && currentCfa - stackLow <= stackSize)
-                        {
-                            currentStackHeadroom = currentCfa - stackLow;
-                            hasReliableHeadroom  = true;
-                        }
-                    }
-                }
-#endif
-                if (hasReliableHeadroom && currentStackHeadroom >= DwarfLookupHeadroomBytes)
-                    resolveSourceInfo(&stackTrace);
-                else
-                {
-                    // The CFA or stack bounds may be unavailable, or the caller may have too little
-                    // headroom. Resolve the captured addresses on a helper with the measured budget.
-                    struct HelperRequirement
-                    {
-                        std::size_t requiredBytes;
-                        std::size_t callerHeadroom;
-                        std::size_t measuredPeakBytes;
-                        bool hasReliableHeadroom;
-
-                        std::string operator()() const
-                        {
-                            std::string details = "required helper stack " + std::to_string(requiredBytes) +
-                                                  " bytes; caller headroom ";
-                            details += hasReliableHeadroom ? std::to_string(callerHeadroom) : "unavailable";
-                            details += " bytes; measured DWARF peak " + std::to_string(measuredPeakBytes) +
-                                       " bytes; safety margin 50%, rounded up to 64 KiB";
-                            return details; }
-                    } helperRequirement{DwarfLookupHeadroomBytes, currentStackHeadroom,
-                                        MeasuredDwarfLookupStackBytes, hasReliableHeadroom};
-                    struct ThreadAttributes
-                    {
-                        pthread_attr_t value{};
-                        int initError = pthread_attr_init(&value);
-                        ~ThreadAttributes()
-                        {
-                            if (initError == 0)
-                                pthread_attr_destroy(&value);
-                        }
-                    } attributes;
-                    if (attributes.initError != 0)
-                    {
-                        throw SourceLookupThreadError(attributes.initError, std::generic_category(),
-                                                      "GetCallStack: pthread_attr_init failed for DWARF lookup; " +
-                                                          helperRequirement());
-                    }
-                    const auto stackSizeError =
-                        pthread_attr_setstacksize(&attributes.value, DwarfLookupHeadroomBytes);
-                    if (stackSizeError != 0)
-                    {
-                        throw SourceLookupThreadError(stackSizeError, std::generic_category(),
-                                                      "GetCallStack: pthread_attr_setstacksize failed for DWARF "
-                                                      "lookup; " + helperRequirement());
-                    }
-                    pthread_t resolver{};
-                    const auto createError =
-                        pthread_create(&resolver, &attributes.value, resolveSourceInfo, &stackTrace);
-                    if (createError != 0)
-                    {
-                        throw SourceLookupThreadError(createError, std::generic_category(),
-                                                      "GetCallStack: pthread_create failed for DWARF lookup; " +
-                                                          helperRequirement());
-                    }
-                    // A failed join would leave the worker referencing stackTrace. The thread was
-                    // created with a valid joinable ID, so failure here is an invariant violation.
-                    if (pthread_join(resolver, nullptr) != 0)
-                        std::terminate();
-                }
-#endif
+                ResolveLinuxSymbols(stackTrace);
+        #if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+                ResolveLinuxSourceInfo(stackTrace, frameCfas, capturedFrameCount);
+        #endif
     #endif
             }
-#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX && defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) &&                  \
-    LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+    #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX && defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) &&                     \
+        LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
             catch (const SourceLookupThreadError&)
             {
                 throw;
             }
-#endif
+    #endif
             catch (...)
-            { /* Preserve captured addresses if optional enrichment fails. */
+            { /* Preserve captured addresses if optional symbol enrichment fails. */
             }
 #endif
 #if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL != 0
@@ -484,6 +215,308 @@ namespace LLUtils
             return stackTrace;
 #endif
         }
+
+      private:
+
+        static constexpr std::size_t MaxStackFrames = 64;
+#if LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX && defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) &&                         \
+    LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+        struct SourceLookupThreadError final : std::system_error
+        {
+            using std::system_error::system_error;
+        };
+#endif
+
+#if defined(LLUTILS_ENABLE_DEBUG_SYMBOLS) && LLUTILS_ENABLE_DEBUG_SYMBOLS == 1
+    #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32
+        static void ResolveWindowsSymbols(StackTrace& stackTrace)
+        {
+            // DbgHelp is process-wide. Keep the existing cross-module lock name, but do
+            // not wait for another failing thread, or use DbgHelp after a lock failure.
+            struct SymbolSession
+            {
+                HANDLE mutex     = CreateMutexW(nullptr, FALSE, L"OIV_Symbol_Api_Mutex_Lock");
+                HANDLE process   = GetCurrentProcess();
+                bool locked      = false;
+                bool initialized = false;
+                SymbolSession()
+                {
+                    if (mutex != nullptr)
+                    {
+                        const auto result = WaitForSingleObject(mutex, 0);
+                        locked            = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+                        if (locked && result != WAIT_ABANDONED)
+                        {
+                            const auto initialize = [&]<typename CharT>()
+                            {
+                                if constexpr (std::is_same_v<CharT, wchar_t>)
+                                    return SymInitializeW(process, nullptr, TRUE) != FALSE;
+                                else
+                                    return SymInitialize(process, nullptr, TRUE) != FALSE;
+                            };
+                            initialized = initialize.template operator()<native_char_type>();
+                        }
+                    }
+                }
+                ~SymbolSession()
+                {
+                    if (initialized)
+                        SymCleanup(process);
+                    if (locked)
+                        ReleaseMutex(mutex);
+                    if (mutex != nullptr)
+                        CloseHandle(mutex);
+                }
+            } symbols;
+            if (symbols.initialized)
+            {
+                constexpr std::size_t MaxName = 256;
+                const auto resolveSymbols     = [&]<typename CharT, typename Trace>(Trace& trace)
+                {
+                    if constexpr (std::is_same_v<CharT, wchar_t>)
+                    {
+                        alignas(SYMBOL_INFOW) std::array<std::byte, sizeof(SYMBOL_INFOW) + MaxName * sizeof(wchar_t)>
+                            storage{};
+                        auto* symbol         = reinterpret_cast<SYMBOL_INFOW*>(storage.data());
+                        symbol->SizeOfStruct = sizeof(SYMBOL_INFOW);
+                        symbol->MaxNameLen   = MaxName;
+                        for (auto& entry : trace)
+                        {
+                            if (SymFromAddrW(symbols.process, entry.address, nullptr, symbol))
+                                entry.name.assign(symbol->Name, symbol->NameLen);
+                            IMAGEHLP_LINEW64 line{};
+                            line.SizeOfStruct = sizeof(line);
+                            DWORD displacement{};
+                            if (SymGetLineFromAddrW64(symbols.process, entry.address, &displacement, &line))
+                            {
+                                entry.line         = line.LineNumber;
+                                entry.displacement = displacement;
+                                if (line.FileName != nullptr)
+                                    entry.sourceFileName = line.FileName;
+                            }
+                            IMAGEHLP_MODULEW64 module{};
+                            module.SizeOfStruct = sizeof(module);
+                            if (SymGetModuleInfoW64(symbols.process, entry.address, &module))
+                                entry.moduleName = module.ImageName;
+                        }
+                    }
+                    else
+                    {
+                        alignas(SYMBOL_INFO) std::array<std::byte, sizeof(SYMBOL_INFO) + MaxName> storage{};
+                        auto* symbol         = reinterpret_cast<SYMBOL_INFO*>(storage.data());
+                        symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+                        symbol->MaxNameLen   = MaxName;
+                        for (auto& entry : trace)
+                        {
+                            if (SymFromAddr(symbols.process, entry.address, nullptr, symbol))
+                                entry.name.assign(symbol->Name, symbol->NameLen);
+                            IMAGEHLP_LINE64 line{};
+                            line.SizeOfStruct = sizeof(line);
+                            DWORD displacement{};
+                            if (SymGetLineFromAddr64(symbols.process, entry.address, &displacement, &line))
+                            {
+                                entry.line         = line.LineNumber;
+                                entry.displacement = displacement;
+                                if (line.FileName != nullptr)
+                                    entry.sourceFileName = line.FileName;
+                            }
+                            IMAGEHLP_MODULE64 module{};
+                            module.SizeOfStruct = sizeof(module);
+                            if (SymGetModuleInfo64(symbols.process, entry.address, &module))
+                                entry.moduleName = module.ImageName;
+                        }
+                    }
+                };
+                resolveSymbols.template operator()<native_char_type>(stackTrace);
+            }
+        }
+    #elif LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
+        static void ResolveLinuxSymbols(StackTrace& stackTrace)
+        {
+            for (auto& entry : stackTrace)
+            {
+                Dl_info info{};
+                if (dladdr(reinterpret_cast<void*>(entry.address), &info))
+                {
+                    if (info.dli_fname != nullptr)
+                        entry.moduleName = info.dli_fname;
+                    if (info.dli_sname != nullptr)
+                    {
+                        int status{};
+                        const std::unique_ptr<char, decltype(&std::free)> name(
+                            abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status), &std::free);
+                        entry.name = status == 0 && name ? name.get() : info.dli_sname;
+                    }
+                }
+            }
+        }
+        #if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+        static void ResolveLinuxSourceInfo(StackTrace& stackTrace,
+                                           const std::array<std::uintptr_t, MaxStackFrames>& frameCfas,
+                                           std::size_t capturedFrameCount)
+        {
+            const auto resolveSourceInfo = [](void* context) noexcept -> void*
+            {
+                try
+                {
+                    auto& trace = *static_cast<StackTrace*>(context);
+                    // elfutils does not promise thread safety for libdwfl; serialize the
+                    // process-wide module lookup because stack traces can be captured concurrently.
+                    static std::mutex dwflMutex;
+                    const std::lock_guard<std::mutex> lock(dwflMutex);
+                    static char* debuginfoPath            = nullptr;
+                    static const Dwfl_Callbacks callbacks = []
+                    {
+                        Dwfl_Callbacks result{};
+                        result.find_elf       = dwfl_linux_proc_find_elf;
+                        result.find_debuginfo = dwfl_standard_find_debuginfo;
+                        // The standard callback reads this path slot while searching for debug files.
+                        result.debuginfo_path = &debuginfoPath;
+                        return result;
+                    }();
+                    std::unique_ptr<Dwfl, decltype(&dwfl_end)> dwfl(dwfl_begin(&callbacks), &dwfl_end);
+                    if (dwfl && dwfl_linux_proc_report(dwfl.get(), getpid()) == 0 &&
+                        dwfl_report_end(dwfl.get(), nullptr, nullptr) == 0)
+                    {
+                        for (auto& entry : trace)
+                        {
+                            const auto address = static_cast<Dwarf_Addr>(entry.address == 0 ? 0 : entry.address - 1);
+                            auto* module       = dwfl_addrmodule(dwfl.get(), address);
+                            auto* line         = module == nullptr ? nullptr : dwfl_module_getsrc(module, address);
+                            if (line == nullptr)
+                                continue;
+                            Dwarf_Addr lineAddress{};
+                            int lineNumber{};
+                            const auto* file = dwfl_lineinfo(line, &lineAddress, &lineNumber, nullptr, nullptr,
+                                                             nullptr);
+                            if (file != nullptr)
+                                entry.sourceFileName = file;
+                            if (lineNumber > 0)
+                                entry.line = static_cast<uint32_t>(lineNumber);
+                            const auto displacement = address >= lineAddress ? address - lineAddress : Dwarf_Addr{};
+                            if (displacement <= std::numeric_limits<uint32_t>::max())
+                                entry.displacement = static_cast<uint32_t>(displacement);
+                        }
+                    }
+                }
+                catch (...)
+                { /* Keep raw addresses if optional source lookup fails. */
+                }
+                return nullptr;
+            };
+            // Stack-watermark experiments in Void Linux musl (GCC 14.2.1 / Clang 21.1.8,
+            // elfutils 0.197) measured the DWARF lookup increment at 152,736–153,032 bytes
+            // before this helper extraction. Repeating the benchmark after extraction with
+            // GCC 14.2.1 measured 153,584 bytes. The increment stayed constant across caller
+            // depths 0–64 and synthetic frames 256 B–16 KiB. The benchmark compares real
+            // GetCallStack() runs with and without DWARF lookup.
+            constexpr std::size_t MeasuredDwarfLookupStackBytes = 153'584;
+            constexpr std::size_t SafetyMarginPercent           = 50;
+            constexpr std::size_t BudgetRoundingBytes           = 64 * 1024;
+            constexpr std::size_t DwarfLookupHeadroomBytes      = []
+            {
+                constexpr auto withMargin = (MeasuredDwarfLookupStackBytes * (100 + SafetyMarginPercent) + 99) / 100;
+                return ((withMargin + BudgetRoundingBytes - 1) / BudgetRoundingBytes) * BudgetRoundingBytes;
+            }();
+
+            // Planning estimate from the thread's starting point: 153,584 B for DWARF plus
+            // 64 frames × 1,024 B = 219,120 B; with the 50% margin that is 328,680 B, rounded
+            // up to 384 KiB. At this call site, existing caller frames have already consumed
+            // stack and are reflected in the CFA-to-boundary measurement below, so do not add
+            // them a second time to the runtime headroom threshold.
+            std::size_t currentStackHeadroom{};
+            bool hasReliableHeadroom = false;
+            #if defined(__x86_64__) || defined(__aarch64__)
+            // CFA is the unwinder's call-site stack coordinate, not a bit-precise live-SP
+            // snapshot. On the validated downward-growing ABIs it is a very accurate
+            // approximation of remaining headroom; uncertain measurements always use a helper.
+            pthread_attr_t currentAttributes{};
+            if (pthread_getattr_np(pthread_self(), &currentAttributes) == 0)
+            {
+                void* stackBase{};
+                std::size_t stackSize{};
+                const auto stackQuery = pthread_attr_getstack(&currentAttributes, &stackBase, &stackSize);
+                pthread_attr_destroy(&currentAttributes);
+                if (stackQuery == 0 && capturedFrameCount != 0)
+                {
+                    const auto stackLow   = reinterpret_cast<std::uintptr_t>(stackBase);
+                    const auto currentCfa = frameCfas[0];
+                    if (currentCfa >= stackLow && currentCfa - stackLow <= stackSize)
+                    {
+                        currentStackHeadroom = currentCfa - stackLow;
+                        hasReliableHeadroom  = true;
+                    }
+                }
+            }
+            #endif
+            if (hasReliableHeadroom && currentStackHeadroom >= DwarfLookupHeadroomBytes)
+                resolveSourceInfo(&stackTrace);
+            else
+            {
+                // The CFA or stack bounds may be unavailable, or the caller may have too little
+                // headroom. Resolve the captured addresses on a helper with the measured budget.
+                struct HelperRequirement
+                {
+                    std::size_t requiredBytes;
+                    std::size_t callerHeadroom;
+                    std::size_t measuredPeakBytes;
+                    bool hasReliableHeadroom;
+
+                    std::string operator()() const
+                    {
+                        std::string details = "required helper stack " + std::to_string(requiredBytes) +
+                                              " bytes; caller headroom ";
+                        details += hasReliableHeadroom ? std::to_string(callerHeadroom) : "unavailable";
+                        details += " bytes; measured DWARF peak " + std::to_string(measuredPeakBytes) +
+                                   " bytes; safety margin 50%, rounded up to 64 KiB";
+                        return details;
+                    }  // LCOV_EXCL_LINE
+                } helperRequirement{DwarfLookupHeadroomBytes, currentStackHeadroom, MeasuredDwarfLookupStackBytes,
+                                    hasReliableHeadroom};
+                struct ThreadAttributes
+                {
+                    pthread_attr_t value{};
+                    int initError = pthread_attr_init(&value);
+                    ~ThreadAttributes()
+                    {
+                        if (initError == 0)
+                            pthread_attr_destroy(&value);
+                    }
+                } attributes;
+                if (attributes.initError != 0)
+                {
+                    throw SourceLookupThreadError(attributes.initError, std::generic_category(),
+                                                  "GetCallStack: pthread_attr_init failed for DWARF lookup; " +
+                                                      helperRequirement());
+                }
+                const auto stackSizeError = pthread_attr_setstacksize(&attributes.value, DwarfLookupHeadroomBytes);
+                if (stackSizeError != 0)
+                {
+                    throw SourceLookupThreadError(stackSizeError, std::generic_category(),
+                                                  "GetCallStack: pthread_attr_setstacksize failed for DWARF "
+                                                  "lookup; " +
+                                                      helperRequirement());
+                }
+                pthread_t resolver{};
+                const auto createError = pthread_create(&resolver, &attributes.value, resolveSourceInfo, &stackTrace);
+                if (createError != 0)
+                {
+                    throw SourceLookupThreadError(createError, std::generic_category(),
+                                                  "GetCallStack: pthread_create failed for DWARF lookup; " +
+                                                      helperRequirement());
+                }
+                // A failed join would leave the worker referencing stackTrace. The thread was
+                // created with a valid joinable ID, so failure here is an invariant violation.
+                if (pthread_join(resolver, nullptr) != 0)
+                    std::terminate();
+            }
+        }
+        #endif
+    #endif
+
+#endif
+
+      public:
 
         struct OSVersion
         {
