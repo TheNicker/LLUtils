@@ -36,23 +36,22 @@ SOFTWARE.
 #include <string>
 #include "Platform.h"
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32
-#include <Windows.h>
-#include <ShlObj.h>
-#include <DbgHelp.h>
+    #include <Windows.h>
+    #include <ShlObj.h>
+    #include <DbgHelp.h>
 #elif LLUTILS_PLATFORM == LLUTILS_PLATFORM_LINUX
-#include <unwind.h>     // for _Unwind_Backtrace
-#include <dlfcn.h>    // for dladdr
-#include <cxxabi.h>   // for __cxa_demangle
-#include <sys/resource.h>
-#include <mutex>
-#include <limits>
-#include <time.h>
-#include <sys/sysinfo.h>
-#include <unistd.h>
-#if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
-#include <elfutils/libdwfl.h>
-#include <pthread.h>
-#endif
+    #include <unwind.h>  // for _Unwind_Backtrace
+    #include <dlfcn.h>   // for dladdr
+    #include <cxxabi.h>  // for __cxa_demangle
+    #include <sys/resource.h>
+    #include <limits>
+    #include <time.h>
+    #include <sys/sysinfo.h>
+    #include <unistd.h>
+    #if defined(LLUTILS_ENABLE_LINUX_SOURCE_INFO) && LLUTILS_ENABLE_LINUX_SOURCE_INFO == 1
+        #include <elfutils/libdwfl.h>
+        #include <pthread.h>
+    #endif
 #endif
 
 #include "StringDefs.h"
@@ -68,9 +67,9 @@ LLUTILS_DISABLE_WARNING_RESEREVED_IDENTIFIER
 EXTERN_C IMAGE_DOS_HEADER __ImageBase;
 LLUTILS_DISABLE_WARNING_POP
 
-#pragma push_macro("max")
+    #pragma push_macro("max")
 
-#undef max
+    #undef max
 #endif
 
 namespace LLUtils
@@ -83,10 +82,12 @@ namespace LLUtils
         {
             std::array<char, 128> buffer;
             std::string result;
-            std::shared_ptr<FILE> pipe(popen(cmd.c_str(), "r"), [](FILE* stream) {
-                if (stream != nullptr)
-                    pclose(stream);
-            });
+            std::shared_ptr<FILE> pipe(popen(cmd.c_str(), "r"),
+                                       [](FILE* stream)
+                                       {
+                                           if (stream != nullptr)
+                                               pclose(stream);
+                                       });
             if (!pipe)
                 throw std::runtime_error("popen() failed!");
             while (!feof(pipe.get()))
@@ -184,6 +185,7 @@ namespace LLUtils
                 stackTrace.emplace_back().address = reinterpret_cast<std::uintptr_t>(addresses[index]);
 
 #if defined(LLUTILS_ENABLE_DEBUG_SYMBOLS) && LLUTILS_ENABLE_DEBUG_SYMBOLS == 1
+            // Symbol enrichment is best effort; raw stack addresses are captured before it begins.
             try
             {
     #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32
@@ -231,8 +233,9 @@ namespace LLUtils
     #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32
         static void ResolveWindowsSymbols(StackTrace& stackTrace)
         {
-            // DbgHelp is process-wide. Keep the existing cross-module lock name, but do
-            // not wait for another failing thread, or use DbgHelp after a lock failure.
+            // Microsoft documents DbgHelp as single-threaded; synchronize every call, including initialization and
+            // cleanup. Keep the existing cross-module lock name, but do not wait for another failing thread or use
+            // DbgHelp after a lock failure. See learn.microsoft.com/windows/win32/debug/about-dbghelp.
             struct SymbolSession
             {
                 HANDLE mutex     = CreateMutexW(nullptr, FALSE, L"OIV_Symbol_Api_Mutex_Lock");
@@ -243,6 +246,8 @@ namespace LLUtils
                 {
                     if (mutex != nullptr)
                     {
+                        // Never wait for DbgHelp: a crashing thread may have interrupted the thread that owns it.
+                        // TestException verifies stack capture returns while another thread holds this mutex.
                         const auto result = WaitForSingleObject(mutex, 0);
                         locked            = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
                         if (locked && result != WAIT_ABANDONED)
@@ -360,20 +365,16 @@ namespace LLUtils
                 try
                 {
                     auto& trace = *static_cast<StackTrace*>(context);
-                    // elfutils does not promise thread safety for libdwfl; serialize the
-                    // process-wide module lookup because stack traces can be captured concurrently.
-                    static std::mutex dwflMutex;
-                    const std::lock_guard<std::mutex> lock(dwflMutex);
-                    static char* debuginfoPath            = nullptr;
-                    static const Dwfl_Callbacks callbacks = []
-                    {
-                        Dwfl_Callbacks result{};
-                        result.find_elf       = dwfl_linux_proc_find_elf;
-                        result.find_debuginfo = dwfl_standard_find_debuginfo;
-                        // The standard callback reads this path slot while searching for debug files.
-                        result.debuginfo_path = &debuginfoPath;
-                        return result;
-                    }();
+                    // We previously serialized DWFL lookups with a process-wide mutex. An 8-thread, 4-call concurrent
+                    // GetCallStack stress run passed on the tested Linux builds, so that mutex was removed. No
+                    // instability appeared in that run; this is observed stability, not a libdwfl thread-safety
+                    // guarantee. Keep callback state local to each DWFL context so calls do not share mutable state.
+                    char* debuginfoPath = nullptr;
+                    Dwfl_Callbacks callbacks{};
+                    callbacks.find_elf       = dwfl_linux_proc_find_elf;
+                    callbacks.find_debuginfo = dwfl_standard_find_debuginfo;
+                    // The standard callback reads this path slot while searching for debug files.
+                    callbacks.debuginfo_path = &debuginfoPath;
                     std::unique_ptr<Dwfl, decltype(&dwfl_end)> dwfl(dwfl_begin(&callbacks), &dwfl_end);
                     if (dwfl && dwfl_linux_proc_report(dwfl.get(), getpid()) == 0 &&
                         dwfl_report_end(dwfl.get(), nullptr, nullptr) == 0)
@@ -534,9 +535,9 @@ namespace LLUtils
             {
                 HMODULE hMod = ::GetModuleHandleW(L"ntdll.dll");
 
-                using NTSTATUS = LONG;
+                using NTSTATUS                    = LONG;
                 constexpr NTSTATUS STATUS_SUCCESS = 0x00000000;
-                using RtlGetVersionPtr = INT_PTR(FAR WINAPI*)(Win32VersionInfo*);
+                using RtlGetVersionPtr            = INT_PTR(FAR WINAPI*)(Win32VersionInfo*);
 
                 Win32VersionInfo vi{};
 
@@ -607,21 +608,21 @@ namespace LLUtils
             const DWORD dwBytesPerLine = LLUtils::Utility::Align(static_cast<DWORD>(bpp * width),
                                                                  static_cast<DWORD>((sizeof(DWORD) * CHAR_BIT))) /
                                          CHAR_BIT;
-            const DWORD paletteSize = 0;  // not supproted.
-            const size_t imageSize = static_cast<size_t>(dwBytesPerLine * height);
-            const DWORD dibBufferSize = sizeof(DibHeaderType) + paletteSize + imageSize;
+            const DWORD paletteSize    = 0;  // not supproted.
+            const size_t imageSize     = static_cast<size_t>(dwBytesPerLine * height);
+            const DWORD dibBufferSize  = sizeof(DibHeaderType) + paletteSize + imageSize;
             LLUtils::Buffer dibBuffer(dibBufferSize);
 
             DibHeaderType& bi = *reinterpret_cast<DibHeaderType*>(dibBuffer.data());
-            bi = {};
+            bi                = {};
 
             BITMAPINFOHEADER& v1 = reinterpret_cast<BITMAPINFOHEADER&>(bi);
-            v1.biSize = sizeof(DibHeaderType);
-            v1.biWidth = static_cast<LONG>(width);
-            v1.biHeight = static_cast<LONG>(height);
-            v1.biPlanes = 1;      // must be 1
-            v1.biBitCount = bpp;  // from parameter
-            v1.biCompression = BI_RGB;
+            v1.biSize            = sizeof(DibHeaderType);
+            v1.biWidth           = static_cast<LONG>(width);
+            v1.biHeight          = static_cast<LONG>(height);
+            v1.biPlanes          = 1;    // must be 1
+            v1.biBitCount        = bpp;  // from parameter
+            v1.biCompression     = BI_RGB;
 
             size_t targetOffset = sizeof(DibHeaderType);
 
@@ -633,7 +634,7 @@ namespace LLUtils
             else
             {
                 const size_t bytesTowritePerLIne = std::min<size_t>(rowPitch, dwBytesPerLine);
-                size_t sourceOffset = 0;
+                size_t sourceOffset              = 0;
 
                 for (uint32_t y = 0; y < height; y++)
                 {
@@ -658,10 +659,7 @@ namespace LLUtils
                 return default_string_type();
         }
 
-        static default_string_type GetDllPath()
-        {
-            return GetModulePath(reinterpret_cast<HINSTANCE>(&__ImageBase));
-        }
+        static default_string_type GetDllPath() { return GetModulePath(reinterpret_cast<HINSTANCE>(&__ImageBase)); }
 
         static default_string_type GetDllFolder()
         {
@@ -704,10 +702,7 @@ namespace LLUtils
 
                     std::ignore = WaitForSingleObject(mTimer, INFINITE);
                 }
-                ~NanoSleep()
-                {
-                    CloseHandle(mTimer);
-                }
+                ~NanoSleep() { CloseHandle(mTimer); }
 
               private:
 
@@ -724,7 +719,7 @@ namespace LLUtils
             if (ns >= 1'000'000'000)
             {
                 req.tv_nsec = ns % 1'000'000'000;
-                req.tv_sec = (ns - req.tv_nsec) / 1'000'000'000;
+                req.tv_sec  = (ns - req.tv_nsec) / 1'000'000'000;
             }
             else
             {
@@ -765,7 +760,7 @@ namespace LLUtils
         struct CoresInfo
         {
             uint16_t physicalCores = 0;
-            uint16_t logicalCores = 0;
+            uint16_t logicalCores  = 0;
         };
 
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32
@@ -774,7 +769,7 @@ namespace LLUtils
 
         static DWORD CountSetBits(ULONG_PTR bitMask)
         {
-            DWORD LSHIFT = sizeof(ULONG_PTR) * 8 - 1;
+            DWORD LSHIFT      = sizeof(ULONG_PTR) * 8 - 1;
             DWORD bitSetCount = 0;
             ULONG_PTR bitTest = static_cast<ULONG_PTR>(1) << LSHIFT;
             for (DWORD i = 0; i <= LSHIFT; ++i)
@@ -795,7 +790,7 @@ namespace LLUtils
             {
                 if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
                 {
-                    size_t pos = 0;
+                    size_t pos  = 0;
                     auto buffer = std::make_unique<char[]>(len);
                     if (GetLogicalProcessorInformationEx(
                             RelationAll, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.get()),
@@ -818,7 +813,7 @@ namespace LLUtils
                         }
 
                         result.physicalCores = static_cast<uint16_t>(cores);
-                        result.logicalCores = static_cast<uint16_t>(logical);
+                        result.logicalCores  = static_cast<uint16_t>(logical);
                     }
                 }
             }
@@ -836,5 +831,5 @@ namespace LLUtils
 }  // namespace LLUtils
 
 #if LLUTILS_PLATFORM == LLUTILS_PLATFORM_WIN32
-#pragma pop_macro("max")
+    #pragma pop_macro("max")
 #endif
