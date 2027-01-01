@@ -75,6 +75,32 @@ TEST_CASE("Exception records carry the operation scope active when the diagnosti
     CHECK(output[0].record.threadId == PlatformUtility::GetCurrentThreadId());
 }
 
+TEST_CASE("Exception logging can be disabled at initialization without suppressing other listeners",
+          "[logging][exception]")
+{
+    const LoggerOptions legacyOptions{LogDefaults::GlobalMinimumLevel,
+                                      LogDefaults::QueueRecords,
+                                      LogDefaults::MessageBytes,
+                                      LogDefaults::FlushInterval,
+                                      LogDefaults::FlushSeverity,
+                                      {},
+                                      {},
+                                      {},
+                                      {}};
+    CHECK(legacyOptions.exceptionLoggingEnabled);
+
+    Runtime run;
+    run.options.exceptionLoggingEnabled = false;
+    run.Start();
+
+    unsigned observed = 0;
+    auto subscription = Exception::OnException.Subscribe([&](const auto&) { ++observed; });
+    LL_EXCEPTION_DONT_THROW(Exception::ErrorCode::RuntimeError, "initially disabled");
+    REQUIRE(Logger::Flush() == LogResult::Success);
+    CHECK(observed == 1);
+    CHECK(run.sink->Read().empty());
+}
+
 TEST_CASE("Old exception snapshots cannot access a stopped or replacement session", "[logging][exception][concurrency]")
 {
     Runtime run;

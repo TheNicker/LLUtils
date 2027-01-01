@@ -131,30 +131,33 @@ namespace LLUtils
                 }
                 session->config.store(config);
                 LoggingDetail::EmergencyFile::Open(session->options.emergencyPath);
-                const auto category            = RegisterCategory("LLUtils.Exception");
-                session->exceptionSubscription = Exception::OnException.Subscribe(
-                    [session, category](const Exception::EventArgs& args)
-                    {
-                        if (Reentrant())
+                if (session->options.exceptionLoggingEnabled)
+                {
+                    const auto category = RegisterCategory("LLUtils.Exception");
+                    session->exceptionSubscription = Exception::OnException.Subscribe(
+                        [session, category](const Exception::EventArgs& args)
                         {
-                            Emergency(EmergencyDetail::Emergency::ExceptionMessage);  // LCOV_EXCL_LINE -- Raise only runs when the emitter already verified !Active()
-                            return;                                                     // LCOV_EXCL_LINE
-                        }
-                        try
-                        {
-                            LogToSession<nullptr>(
-                                session, category, LogLevel::Error, [&] { return FormatException(args); },
-                                // An empty .operation is the normal case for exceptions: they are observed
-                                // synchronously inside their own constructor, so the ambient OperationScope is still
-                                // authoritative at this instant and Capture reads it. A present value
-                                // forces a specific correlation, including present zero for "none".
-                                Origin{.source = args.source, .threadId = args.threadId});
-                        }
-                        catch (...)
-                        {
-                            Emergency("Exception logging failed\n");
-                        }
-                    });
+                            if (Reentrant())
+                            {
+                                Emergency(EmergencyDetail::Emergency::ExceptionMessage);  // LCOV_EXCL_LINE -- Raise only runs when the emitter already verified !Active()
+                                return;                                                     // LCOV_EXCL_LINE
+                            }
+                            try
+                            {
+                                LogToSession<nullptr>(
+                                    session, category, LogLevel::Error, [&] { return FormatException(args); },
+                                    // An empty .operation is the normal case for exceptions: they are observed
+                                    // synchronously inside their own constructor, so the ambient OperationScope is still
+                                    // authoritative at this instant and Capture reads it. A present value
+                                    // forces a specific correlation, including present zero for "none".
+                                    Origin{.source = args.source, .threadId = args.threadId});
+                            }
+                            catch (...)
+                            {
+                                Emergency("Exception logging failed\n");
+                            }
+                        });
+                }
                 session->writer = StartThread([session] { session->delivery.Run(session->queue); });
                 sSession.store(session);
                 sActive.store(true, std::memory_order_release);

@@ -112,6 +112,9 @@ namespace LLUtils
         std::vector<LogSinkOptions> sinks;  // Fixed destination list for this session; thresholds/layouts can change.
         // First nonempty configured path is process-owned and survives shutdown; empty leaves it unopened.
         std::filesystem::path emergencyPath;
+        // Whether LLUtils::Exception notifications are forwarded to the logger after initialization.
+        // Kept last so existing positional aggregate initializers retain their field mapping.
+        bool exceptionLoggingEnabled = true;
     };
 
     // Generated session segments with complete-record rotation and best-effort closed-file retention.
